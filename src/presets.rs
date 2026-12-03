@@ -19,14 +19,6 @@ pub enum Origin {
 }
 
 impl Origin {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Builtin => "fábrica",
-            Self::User => "propios",
-            Self::Market => "importados",
-        }
-    }
-
     fn dir_name(self) -> &'static str {
         match self {
             Self::Builtin => "builtin",

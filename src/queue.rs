@@ -101,37 +101,31 @@ impl Queue {
     /// Siguiente pista. `auto` = terminó por sí sola (respeta repeat).
     /// Devuelve el path a reproducir, o `None` si la cola se terminó.
     pub fn next(&mut self, auto: bool) -> Option<PathBuf> {
-        if self.items.is_empty() {
+        self.index = Some(self.next_index(self.index, self.items.len(), auto)?);
+        self.current().cloned()
+    }
+
+    /// Índice que sigue en una lista de `len`, según aleatorio y repetir.
+    /// También lo usa la cola de Spotify.
+    pub fn next_index(&mut self, current: Option<usize>, len: usize, auto: bool) -> Option<usize> {
+        if len == 0 {
             return None;
         }
-        let next_index = match self.shuffle {
-            true => {
-                if self.items.len() == 1 {
-                    0
-                } else {
-                    let current = self.index.unwrap_or(0);
-                    let candidates: Vec<usize> =
-                        (0..self.items.len()).filter(|i| *i != current).collect();
-                    candidates[self.rng.below(candidates.len())]
-                }
-            }
-            false => match self.index {
-                None => 0,
-                Some(i) => {
-                    if i + 1 < self.items.len() {
-                        i + 1
-                    } else if self.repeat == Repeat::All || !auto {
-                        // El avance automático respeta repeat; el manual
-                        // salta siempre.
-                        0
-                    } else {
-                        return None;
-                    }
-                }
-            },
+        let Some(i) = current else {
+            return Some(if self.shuffle { self.rng.below(len) } else { 0 });
         };
-        self.index = Some(next_index);
-        self.items.get(next_index).cloned()
+        if self.shuffle && len > 1 {
+            // Cualquiera menos la actual.
+            return Some((i + 1 + self.rng.below(len - 1)) % len);
+        }
+        if i + 1 < len {
+            Some(i + 1)
+        } else if self.repeat == Repeat::All || !auto {
+            // El avance automático respeta repeat; el manual salta siempre.
+            Some(0)
+        } else {
+            None
+        }
     }
 
     pub fn prev(&mut self) -> Option<PathBuf> {

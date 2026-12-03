@@ -43,7 +43,7 @@ enum DeviceCommand {
 pub enum DeviceEvent {
     /// El navegador está abierto esperando que el usuario autorice.
     WaitingLogin,
-    Connected(String),
+    Connected,
     /// La conexión terminó; hay que crear otro `Device`.
     Error(String),
     Position(u32),
@@ -225,7 +225,7 @@ async fn run(
     events: &mpsc::Sender<DeviceEvent>,
 ) -> anyhow::Result<()> {
     let session = connect(credentials_dir, allow_login, events).await?;
-    let _ = events.send(DeviceEvent::Connected(session.username()));
+    let _ = events.send(DeviceEvent::Connected);
 
     let player_config = PlayerConfig {
         position_update_interval: Some(Duration::from_millis(500)),

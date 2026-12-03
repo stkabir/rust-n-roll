@@ -91,12 +91,6 @@ impl Library {
         Ok(Self { conn })
     }
 
-    pub fn track_count(&self) -> usize {
-        self.conn
-            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0) as usize
-    }
-
     /// Entradas existentes: path → (mtime, size), para el escaneo incremental.
     pub fn existing_entries(&self) -> HashMap<String, (i64, i64)> {
         let mut out = HashMap::new();

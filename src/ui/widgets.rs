@@ -1,0 +1,302 @@
+//! Piezas compartidas por las vistas: iconos dibujados, botón de play y filas.
+
+use eframe::egui::{
+    self, pos2, vec2, Align, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    Ui, WidgetInfo, Role,
+};
+
+use super::theme::{body, Palette};
+
+pub const ROW_HEIGHT: f32 = 38.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Shuffle,
+    Repeat,
+    Volume,
+    Muted,
+    More,
+    Plus,
+    Close,
+    Back,
+    Wave,
+    Albums,
+    List,
+    Spotify,
+}
+
+pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
+    let stroke = Stroke::new(1.7, color);
+    let at = |x: f32, y: f32| c + vec2(x, y);
+    let line = |points: &[(f32, f32)]| {
+        painter.add(Shape::line(
+            points.iter().map(|(x, y)| at(*x, *y)).collect(),
+            stroke,
+        ));
+    };
+    let solid = |points: &[(f32, f32)]| {
+        painter.add(Shape::convex_polygon(
+            points.iter().map(|(x, y)| at(*x, *y)).collect(),
+            color,
+            Stroke::NONE,
+        ));
+    };
+    // Arco centrado en (cx, cy), de `from` a `to` en grados.
+    let arc = |cx: f32, cy: f32, r: f32, from: f32, to: f32| {
+        let points = (0..=12)
+            .map(|i| {
+                let a = (from + (to - from) * i as f32 / 12.0).to_radians();
+                at(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        painter.add(Shape::line(points, stroke));
+    };
+    match icon {
+        Icon::Play => solid(&[(-5.0, -8.0), (9.0, 0.0), (-5.0, 8.0)]),
+        Icon::Pause => {
+            solid(&[(-7.0, -8.0), (-2.0, -8.0), (-2.0, 8.0), (-7.0, 8.0)]);
+            solid(&[(2.0, -8.0), (7.0, -8.0), (7.0, 8.0), (2.0, 8.0)]);
+        }
+        Icon::Next => {
+            solid(&[(-6.0, -6.5), (4.0, 0.0), (-6.0, 6.5)]);
+            solid(&[(4.5, -6.5), (7.0, -6.5), (7.0, 6.5), (4.5, 6.5)]);
+        }
+        Icon::Previous => {
+            solid(&[(6.0, -6.5), (6.0, 6.5), (-4.0, 0.0)]);
+            solid(&[(-7.0, -6.5), (-4.5, -6.5), (-4.5, 6.5), (-7.0, 6.5)]);
+        }
+        Icon::Shuffle => {
+            line(&[(-8.0, -4.5), (-4.0, -4.5), (3.0, 4.5), (7.5, 4.5)]);
+            line(&[(-8.0, 4.5), (-4.0, 4.5), (-2.0, 2.0)]);
+            line(&[(1.0, -2.0), (3.0, -4.5), (7.5, -4.5)]);
+            line(&[(5.0, -7.0), (7.5, -4.5), (5.0, -2.0)]);
+            line(&[(5.0, 2.0), (7.5, 4.5), (5.0, 7.0)]);
+        }
+        Icon::Repeat => {
+            line(&[(-7.5, 0.0), (-7.5, -4.5), (7.0, -4.5)]);
+            line(&[(4.5, -7.0), (7.0, -4.5), (4.5, -2.0)]);
+            line(&[(7.5, 0.0), (7.5, 4.5), (-7.0, 4.5)]);
+            line(&[(-4.5, 2.0), (-7.0, 4.5), (-4.5, 7.0)]);
+        }
+        Icon::Volume | Icon::Muted => {
+            solid(&[(-8.0, -3.0), (-4.5, -3.0), (-4.5, 3.0), (-8.0, 3.0)]);
+            solid(&[(-5.0, -3.0), (0.0, -7.0), (0.0, 7.0), (-5.0, 3.0)]);
+            if icon == Icon::Volume {
+                arc(0.0, 0.0, 4.0, -45.0, 45.0);
+                arc(0.0, 0.0, 7.5, -45.0, 45.0);
+            } else {
+                line(&[(3.0, -3.0), (9.0, 3.0)]);
+                line(&[(9.0, -3.0), (3.0, 3.0)]);
+            }
+        }
+        Icon::More => {
+            for x in [-6.0, 0.0, 6.0] {
+                painter.circle_filled(at(x, 0.0), 1.8, color);
+            }
+        }
+        Icon::Plus => {
+            line(&[(-6.0, 0.0), (6.0, 0.0)]);
+            line(&[(0.0, -6.0), (0.0, 6.0)]);
+        }
+        Icon::Close => {
+            line(&[(-5.0, -5.0), (5.0, 5.0)]);
+            line(&[(5.0, -5.0), (-5.0, 5.0)]);
+        }
+        Icon::Back => line(&[(3.0, -6.0), (-3.0, 0.0), (3.0, 6.0)]),
+        Icon::Wave => {
+            for (x, h) in [(-7.0, 3.0), (-3.5, 7.0), (0.0, 4.5), (3.5, 8.0), (7.0, 3.5)] {
+                line(&[(x, -h), (x, h)]);
+            }
+        }
+        Icon::Albums => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                painter.rect_stroke(
+                    Rect::from_center_size(at(x, y), vec2(5.5, 5.5)),
+                    1.0,
+                    stroke,
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+        Icon::List => {
+            for y in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(at(-7.0, y), 1.3, color);
+                line(&[(-3.5, y), (8.0, y)]);
+            }
+        }
+        Icon::Spotify => {
+            painter.circle_stroke(c, 8.5, stroke);
+            arc(0.0, 8.0, 11.0, -116.0, -64.0);
+            arc(0.0, 8.0, 7.8, -116.0, -64.0);
+            arc(0.0, 8.0, 4.8, -116.0, -64.0);
+        }
+    }
+}
+
+fn describe(response: &Response, label: &str) {
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+}
+
+fn paint_icon_button(ui: &Ui, response: &Response, icon: Icon, active: bool, p: &Palette) {
+    let rect = response.rect;
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, p.raised);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if active { p.accent } else { p.ink };
+    paint_icon(ui.painter(), rect.center(), icon, color);
+}
+
+/// Botón de icono con tooltip. `active` lo pinta con el acento.
+pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, p: &Palette) -> Response {
+    let (_, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    paint_icon_button(ui, &response, icon, active, p);
+    describe(&response, label);
+    response.on_hover_text(label)
+}
+
+/// Botón de play: una esfera de vidrio con el color de la escena.
+pub fn play_orb(ui: &mut Ui, playing: bool, p: &Palette) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::click());
+    let painter = ui.painter();
+    let c = rect.center();
+    let deep = Color32::from_rgb(8, 18, 32);
+    let lift = if response.hovered() { 0.12 } else { 0.0 };
+
+    painter.circle_filled(c, 28.0, deep.lerp_to_gamma(p.accent, 0.25));
+    // Degradado: círculos cada vez más claros que bajan hacia la base.
+    const STEPS: i32 = 16;
+    for i in 0..STEPS {
+        let t = i as f32 / (STEPS - 1) as f32;
+        painter.circle_filled(
+            c + vec2(0.0, 7.0 * t),
+            25.5 - 13.0 * t,
+            deep.lerp_to_gamma(p.accent, 0.35 + lift + 0.5 * t),
+        );
+    }
+    // Reflejo superior.
+    painter.add(Shape::ellipse_filled(
+        c - vec2(0.0, 13.0),
+        vec2(17.0, 9.0),
+        Color32::from_white_alpha(46),
+    ));
+    let rim = if response.has_focus() { p.ink } else { p.accent };
+    painter.circle_stroke(c, 27.0, Stroke::new(1.5, rim));
+
+    let icon = if playing { Icon::Pause } else { Icon::Play };
+    paint_icon(painter, c + vec2(0.0, 1.0), icon, Color32::from_black_alpha(120));
+    paint_icon(painter, c, icon, Color32::WHITE);
+
+    let label = if playing { "Pausar" } else { "Reproducir" };
+    describe(&response, label);
+    response.on_hover_text(format!("{label} (espacio)"))
+}
+
+/// Texto de una línea dentro de `rect`, recortado con puntos suspensivos.
+pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, align: Align) {
+    if rect.width() < 8.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let x = match align {
+        Align::Min => rect.left(),
+        Align::Center => rect.center().x - galley.size().x / 2.0,
+        Align::Max => rect.right() - galley.size().x,
+    };
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(x, y), galley, color);
+}
+
+/// Fila de lista: título, detalle y un dato corto a la derecha.
+pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: &Palette) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if current || response.contains_pointer() {
+        ui.painter().rect_filled(rect, 6.0, p.raised);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let mut inner = rect.shrink2(vec2(12.0, 0.0));
+    if !end.is_empty() {
+        let end_rect = inner.with_min_x(inner.right() - 48.0);
+        text_in(ui, end_rect, end, body(13.0), p.muted, Align::Max);
+        inner.max.x -= 60.0;
+    }
+    let mut title_rect = inner;
+    if !detail.is_empty() {
+        let split = inner.left() + inner.width() * 0.58;
+        title_rect.max.x = split - 12.0;
+        text_in(ui, inner.with_min_x(split), detail, body(13.0), p.muted, Align::Min);
+    }
+    if current {
+        let center = title_rect.left_center() + vec2(7.0, 0.0);
+        paint_icon(ui.painter(), center, Icon::Wave, p.accent);
+        title_rect.min.x += 24.0;
+    }
+    text_in(ui, title_rect, title, body(14.0), p.ink, Align::Min);
+    describe(&response, title);
+    response
+}
+
+/// Acción secundaria de una fila, visible al señalarla.
+pub fn row_action(ui: &Ui, row: &Response, icon: Icon, label: &str, p: &Palette) -> bool {
+    if !row.contains_pointer() {
+        return false;
+    }
+    let center = row.rect.right_center() - vec2(82.0, 0.0);
+    let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
+    let response = ui.interact(rect, row.id.with("action"), Sense::click());
+    // Tapa el texto que quede debajo.
+    ui.painter().rect_filled(rect, 6.0, p.raised);
+    paint_icon_button(ui, &response, icon, response.hovered(), p);
+    describe(&response, label);
+    response.on_hover_text(label).clicked()
+}
+
+/// Lista larga de filas: solo dibuja las visibles.
+pub fn rows(ui: &mut Ui, id: &str, count: usize, mut add_row: impl FnMut(&mut Ui, usize)) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .auto_shrink(false)
+            .show_rows(ui, ROW_HEIGHT, count, |ui, range| {
+                for i in range {
+                    add_row(ui, i);
+                }
+            });
+    });
+}
+
+/// Mensaje centrado para vistas vacías.
+pub fn empty(ui: &mut Ui, text: &str, p: &Palette) {
+    ui.add_space(32.0);
+    ui.vertical_centered(|ui| ui.colored_label(p.muted, text));
+}
+
+pub fn fmt_time(secs: f32) -> String {
+    let total = secs.max(0.0) as u32;
+    format!("{}:{:02}", total / 60, total % 60)
+}

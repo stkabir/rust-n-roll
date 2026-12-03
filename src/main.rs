@@ -10,7 +10,7 @@ mod presets;
 mod queue;
 mod smtc;
 mod spotify;
-mod views;
+mod ui;
 
 use eframe::egui;
 
@@ -27,7 +27,6 @@ fn main() -> eframe::Result {
     std::panic::set_hook(Box::new(|info| {
         log::error!("PANIC: {info}");
     }));
-    log::info!("panic hook instalado (tipo: custom si panic hook global está activo)");
 
     let cfg = config::Config::load();
 

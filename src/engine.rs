@@ -69,20 +69,7 @@ impl TapRing {
 #[derive(Clone, Debug)]
 pub struct TrackInfo {
     pub path: std::path::PathBuf,
-    /// Tasa de muestreo del archivo.
-    pub rate: u32,
-    /// Canales del archivo.
-    pub channels: u16,
     pub duration: Option<Duration>,
-}
-
-impl TrackInfo {
-    pub fn title(&self) -> String {
-        self.path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Sin pista".to_string())
-    }
 }
 
 /// Salida de audio + cola de pistas + tap hacia el analizador.
@@ -153,8 +140,6 @@ impl Engine {
 
         Ok(TrackInfo {
             path: path.to_path_buf(),
-            rate: file_rate.get(),
-            channels: file_channels.get(),
             duration,
         })
     }

@@ -18,13 +18,6 @@ impl Theme {
             Self::Light => Self::Dark,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "oscuro",
-            Self::Light => "claro",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
