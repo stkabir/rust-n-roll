@@ -1,0 +1,48 @@
+[package]
+name = "rust-n-roll"
+version = "0.1.0"
+edition = "2024"
+description = "Reproductor de música estilo Windows Media Player con las visualizaciones de Veeet"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+eframe = "0.37"
+env_logger = "0.11"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+keyring = "4"
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-discovery = { version = "0.8", default-features = false, features = ["with-libmdns", "rustls-tls-webpki-roots"] }
+librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+lofty = "0.25"
+log = "0.4"
+rspotify = { version = "0.16", default-features = false, features = ["client-ureq", "ureq-rustls-tls", "cli"] }
+raw-window-handle = "0.6"
+rfd = "0.18"
+rodio = { version = "0.23", features = ["playback"] }
+rubato = "5.1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
+toml = "1"
+ureq = "3"
+uuid = { version = "1", features = ["v4"] }
+veeet = { path = "../music-player" }
+webbrowser = "1"
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "System",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+] }
+winit = "0.30"
+pollster = "0.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
