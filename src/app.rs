@@ -128,6 +128,8 @@ pub struct RnrApp {
 
     // Interfaz.
     pub(crate) art: ArtCache,
+    pub(crate) logo: egui::TextureHandle,
+    hwnd: Option<isize>,
     pub(crate) panel: Panel,
     pub(crate) panel_open: bool,
     pub(crate) tab: Tab,
@@ -136,8 +138,8 @@ pub struct RnrApp {
     pub(crate) list_name: String,
     pub(crate) notice: Option<Notice>,
     pub(crate) theme: Theme,
-    /// Tema y escena con los que se aplicó el estilo vigente.
-    styled: Option<(Theme, VisualPreset)>,
+    /// Tema con el que se aplicó el estilo vigente.
+    styled: Option<Theme>,
     pub(crate) fullscreen: bool,
     pub(crate) last_input: Instant,
     last_dir: Option<String>,
@@ -242,6 +244,8 @@ impl RnrApp {
             found_split: 0,
             search_at: None,
             art: ArtCache::new(),
+            logo: load_logo(&cc.egui_ctx),
+            hwnd,
             panel: Panel::Library,
             panel_open: true,
             tab: Tab::Songs,
@@ -297,9 +301,13 @@ impl RnrApp {
             self.last_input = now;
         }
 
-        if self.styled != Some((self.theme, self.visual.preset)) {
-            self.styled = Some((self.theme, self.visual.preset));
-            theme::apply(ctx, self.theme, &Palette::new(self.theme, self.visual.preset));
+        if self.styled != Some(self.theme) {
+            self.styled = Some(self.theme);
+            let palette = Palette::new(self.theme);
+            theme::apply(ctx, self.theme, &palette);
+            if let Some(hwnd) = self.hwnd {
+                theme::paint_caption(hwnd, &palette);
+            }
         }
 
         // Geometría de la ventana, para recordar posición y tamaño.
@@ -666,6 +674,12 @@ impl RnrApp {
             }
             self.toggle_play();
         }
+        for (key, step) in [(Key::ArrowRight, 5.0), (Key::ArrowLeft, -5.0)] {
+            if pressed(key) {
+                let end = (self.duration_secs() - 1.0).max(0.0);
+                self.seek((self.position_secs() + step).clamp(0.0, end));
+            }
+        }
         if pressed(Key::N) {
             self.skip_next();
         }
@@ -1014,6 +1028,14 @@ impl eframe::App for RnrApp {
         self.spotify.shutdown();
         self.save_session();
     }
+}
+
+fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let bytes = include_bytes!("../assets/logo/app-icon-64.png");
+    let image = image::load_from_memory(bytes).expect("logo incluido en el binario").to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
 }
 
 fn session_path() -> PathBuf {

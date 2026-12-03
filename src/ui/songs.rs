@@ -4,7 +4,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, Popup, Rect, Response, Sense, Stroke, StrokeKind, Ui,
 };
 
-use super::theme::{body, Palette};
+use super::theme::{body, Palette, PINK};
 use super::widgets::{
     describe, fmt_time, paint_icon, row_action, scroll_rows, text_in, Icon,
 };
@@ -12,7 +12,7 @@ use crate::app::{song_count, RnrApp};
 use crate::art::ArtCache;
 use crate::song::{Song, UNKNOWN};
 
-pub const HEIGHT: f32 = 54.0;
+pub const HEIGHT: f32 = 52.0;
 
 pub enum SongAction {
     Play(usize),
@@ -135,20 +135,21 @@ pub fn media_row(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    if current || response.contains_pointer() {
-        ui.painter().rect_filled(rect, 6.0, p.raised);
+    if response.contains_pointer() {
+        ui.painter().rect_filled(rect, 8.0, p.raised);
     }
     if response.has_focus() {
         let stroke = Stroke::new(1.5, p.accent);
         ui.painter().rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
     }
-    let cover = Rect::from_center_size(rect.left_center() + vec2(29.0, 0.0), vec2(42.0, 42.0));
+    let cover = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(40.0, 40.0));
     paint_cover(ui, cover, art_key, art, p);
     if current {
-        ui.painter().rect_filled(cover, 4.0, Color32::from_black_alpha(150));
-        paint_icon(ui.painter(), cover.center(), Icon::Wave, p.accent);
+        ui.painter().rect_filled(cover, 6.0, Color32::from_black_alpha(150));
+        paint_icon(ui.painter(), cover.center(), Icon::Wave, PINK);
     }
 
+    let title_color = if current { p.live } else { p.ink };
     let mut text = rect.with_min_x(cover.right() + 12.0);
     text.max.x -= 12.0;
     if !end.is_empty() {
@@ -157,11 +158,11 @@ pub fn media_row(
         text.max.x -= 56.0;
     }
     if detail.is_empty() {
-        text_in(ui, text, title, body(14.5), p.ink, Align::Min);
+        text_in(ui, text, title, body(14.0), title_color, Align::Min);
     } else {
         let (above, below) = text.split_top_bottom_at_y(text.center().y);
-        text_in(ui, above.with_min_y(above.bottom() - 20.0), title, body(14.5), p.ink, Align::Min);
-        text_in(ui, below.with_max_y(below.top() + 18.0), detail, body(13.0), p.muted, Align::Min);
+        text_in(ui, above.with_min_y(above.bottom() - 20.0), title, body(14.0), title_color, Align::Min);
+        text_in(ui, below.with_max_y(below.top() + 18.0), detail, body(12.5), p.muted, Align::Min);
     }
     describe(&response, title);
     response
@@ -169,9 +170,9 @@ pub fn media_row(
 
 pub fn paint_cover(ui: &Ui, rect: Rect, key: Option<&str>, art: &mut ArtCache, p: &Palette) {
     match key.and_then(|key| art.get(key)) {
-        Some(texture) => egui::Image::new(&texture).corner_radius(4).paint_at(ui, rect),
+        Some(texture) => egui::Image::new(&texture).corner_radius(6).paint_at(ui, rect),
         None => {
-            ui.painter().rect_filled(rect, 4.0, p.line);
+            ui.painter().rect_filled(rect, 6.0, p.raised);
             paint_icon(ui.painter(), rect.center(), Icon::Wave, p.muted);
         }
     }

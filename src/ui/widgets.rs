@@ -30,7 +30,7 @@ pub enum Icon {
 }
 
 pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
-    let stroke = Stroke::new(1.7, color);
+    let stroke = Stroke::new(1.5, color);
     let at = |x: f32, y: f32| c + vec2(x, y);
     let line = |points: &[(f32, f32)]| {
         painter.add(Shape::line(
@@ -142,75 +142,97 @@ pub fn describe(response: &Response, label: &str) {
 }
 
 fn paint_icon_button(ui: &Ui, response: &Response, icon: Icon, active: bool, p: &Palette) {
-    let rect = response.rect;
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, p.raised);
-    }
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(1.5, p.accent),
-            egui::StrokeKind::Inside,
-        );
+        let stroke = Stroke::new(1.5, p.accent);
+        ui.painter().circle_stroke(response.rect.center(), 15.0, stroke);
     }
-    let color = if active { p.accent } else { p.ink };
-    paint_icon(ui.painter(), rect.center(), icon, color);
+    let color = if active {
+        p.mark
+    } else if response.hovered() {
+        p.ink
+    } else {
+        p.muted
+    };
+    paint_icon(ui.painter(), response.rect.center(), icon, color);
 }
 
 /// Botón de icono con tooltip. `active` lo pinta con el acento.
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, p: &Palette) -> Response {
-    let (_, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    let (_, response) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     paint_icon_button(ui, &response, icon, active, p);
     describe(&response, label);
     response.on_hover_text(label)
 }
 
-/// Botón de play: una esfera de vidrio con el color de la escena.
-pub fn play_orb(ui: &mut Ui, playing: bool, loading: bool, p: &Palette) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::click());
+/// Botón de play, liso y con el acento.
+pub fn play_button(ui: &mut Ui, playing: bool, loading: bool, p: &Palette) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
     let painter = ui.painter();
     let c = rect.center();
-    let deep = Color32::from_rgb(8, 18, 32);
-    let lift = if response.hovered() { 0.12 } else { 0.0 };
-
-    painter.circle_filled(c, 28.0, deep.lerp_to_gamma(p.accent, 0.25));
-    // Degradado: círculos cada vez más claros que bajan hacia la base.
-    const STEPS: i32 = 16;
-    for i in 0..STEPS {
-        let t = i as f32 / (STEPS - 1) as f32;
-        painter.circle_filled(
-            c + vec2(0.0, 7.0 * t),
-            25.5 - 13.0 * t,
-            deep.lerp_to_gamma(p.accent, 0.35 + lift + 0.5 * t),
-        );
-    }
-    // Reflejo superior.
-    painter.add(Shape::ellipse_filled(
-        c - vec2(0.0, 13.0),
-        vec2(17.0, 9.0),
-        Color32::from_white_alpha(46),
-    ));
-    let rim = if response.has_focus() { p.ink } else { p.accent };
+    let grow = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.12);
+    painter.circle_filled(c, 20.0 + grow, p.accent);
     if loading {
         // Arco que gira mientras carga la canción.
-        painter.circle_stroke(c, 27.0, Stroke::new(1.5, p.line));
         let start = ui.input(|i| i.time) as f32 * 5.0;
         let arc = (0..=14)
-            .map(|i| c + 27.0 * egui::Vec2::angled(start + i as f32 * 0.12))
+            .map(|i| c + 16.0 * egui::Vec2::angled(start + i as f32 * 0.12))
             .collect();
-        painter.add(Shape::line(arc, Stroke::new(3.0, rim)));
+        painter.add(Shape::line(arc, Stroke::new(2.5, p.on_accent)));
     } else {
-        painter.circle_stroke(c, 27.0, Stroke::new(1.5, rim));
+        paint_icon(painter, c, if playing { Icon::Pause } else { Icon::Play }, p.on_accent);
     }
-
-    let icon = if playing { Icon::Pause } else { Icon::Play };
-    paint_icon(painter, c + vec2(0.0, 1.0), icon, Color32::from_black_alpha(120));
-    paint_icon(painter, c, icon, Color32::WHITE);
-
+    if response.has_focus() {
+        painter.circle_stroke(c, 21.5, Stroke::new(1.5, p.ink));
+    }
     let label = if playing { "Pausar" } else { "Reproducir" };
     describe(&response, label);
     response.on_hover_text(format!("{label} (espacio)"))
+}
+
+/// Barra fina para posición y volumen. El control aparece al señalarla.
+pub fn bar(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    value: &mut f32,
+    max: f32,
+    label: &str,
+    p: &Palette,
+) -> Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
+    if let Some(pointer) = response.interact_pointer_pos() {
+        *value = (pointer.x - rect.left()) / rect.width() * max;
+        *value = value.clamp(0.0, max);
+    }
+    let active = response.hovered() || response.dragged();
+    let t = ui.ctx().animate_bool_with_time(response.id, active, 0.12);
+    let x = rect.left() + rect.width() * (*value / max);
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 3.0 + t));
+    ui.painter().rect_filled(track, 2.0, p.line);
+    ui.painter().rect_filled(track.with_max_x(x), 2.0, p.accent);
+    if t > 0.0 {
+        ui.painter().circle_filled(pos2(x, rect.center().y), 6.0 * t, p.ink);
+    }
+    let shown = *value as f64;
+    response.widget_info(|| WidgetInfo::slider(true, shown, label));
+    response
+}
+
+/// Pestaña de texto con una línea bajo la activa.
+pub fn tab(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), body(14.5), p.ink)
+        .size()
+        .x;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let color = if selected || response.hovered() || response.has_focus() { p.ink } else { p.muted };
+    text_in(ui, rect.expand2(vec2(2.0, 0.0)), label, body(14.5), color, Align::Center);
+    let t = ui.ctx().animate_bool_with_time(response.id, selected, 0.15);
+    let line = Rect::from_center_size(rect.center_bottom(), vec2(width * t, 2.0));
+    ui.painter().rect_filled(line, 1.0, p.mark);
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
+    response.clicked()
 }
 
 /// Texto de una línea dentro de `rect`, recortado con puntos suspensivos.
@@ -237,8 +259,8 @@ pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: 
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    if current || response.contains_pointer() {
-        ui.painter().rect_filled(rect, 6.0, p.raised);
+    if response.contains_pointer() {
+        ui.painter().rect_filled(rect, 8.0, p.raised);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -262,10 +284,11 @@ pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: 
     }
     if current {
         let center = title_rect.left_center() + vec2(7.0, 0.0);
-        paint_icon(ui.painter(), center, Icon::Wave, p.accent);
+        paint_icon(ui.painter(), center, Icon::Wave, p.mark);
         title_rect.min.x += 24.0;
     }
-    text_in(ui, title_rect, title, body(14.0), p.ink, Align::Min);
+    let color = if current { p.mark } else { p.ink };
+    text_in(ui, title_rect, title, body(14.0), color, Align::Min);
     describe(&response, title);
     response
 }

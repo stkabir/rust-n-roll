@@ -6,7 +6,7 @@ use eframe::egui::{self, vec2, Align, Key, Rect, Sense, Ui};
 use super::songs::{media_row, paint_cover, song_list, SongAction, SongList, HEIGHT};
 use super::theme::{body, Palette};
 use super::widgets::{
-    describe, empty, icon_button, row_action, scroll_rows, text_in, Icon,
+    self,     describe, empty, icon_button, row_action, scroll_rows, text_in, Icon,
 };
 use crate::app::{Panel, PlaylistSource, RnrApp, Tab};
 use crate::spotify::LibraryStatus;
@@ -28,12 +28,15 @@ impl RnrApp {
             return;
         }
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
             for (tab, label) in [
                 (Tab::Songs, "Canciones"),
                 (Tab::Albums, "Álbumes"),
                 (Tab::Playlists, "Listas"),
             ] {
-                ui.selectable_value(&mut self.tab, tab, label);
+                if widgets::tab(ui, label, self.tab == tab, p) {
+                    self.tab = tab;
+                }
             }
         });
         ui.add_space(2.0);
@@ -66,12 +69,18 @@ impl RnrApp {
     }
 
     fn draw_search(&mut self, ui: &mut Ui) {
-        let field = egui::TextEdit::singleline(&mut self.search)
-            .hint_text("Buscar en tu música")
-            .font(body(15.0))
-            .margin(egui::Margin::symmetric(12, 9))
-            .desired_width(f32::INFINITY);
-        let response = ui.add(field);
+        let response = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(vec2(34.0, 34.0)));
+                let field = egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Buscar en tu música")
+                    .font(body(14.0))
+                    .margin(egui::Margin::symmetric(12, 8))
+                    .desired_width(f32::INFINITY);
+                ui.add(field)
+            })
+            .inner;
         if std::mem::take(&mut self.focus_search) {
             response.request_focus();
         }
@@ -241,7 +250,7 @@ impl RnrApp {
                             if response.hovered() || response.has_focus() {
                                 let stroke = egui::Stroke::new(2.0, p.accent);
                                 let inside = egui::StrokeKind::Inside;
-                                ui.painter().rect_stroke(cover, 4.0, stroke, inside);
+                                ui.painter().rect_stroke(cover, 6.0, stroke, inside);
                             }
                             let title = cover.left_bottom() + vec2(0.0, 4.0);
                             let title = Rect::from_min_size(title, vec2(cell, 20.0));

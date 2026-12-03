@@ -12,7 +12,7 @@ pub mod widgets;
 use std::time::Duration;
 
 use eframe::egui::{
-    self, emath::easing, vec2, Align, Color32, Frame, Id, Layout, Margin, Rect, Sense, Ui,
+    self, emath::{easing, GuiRounding}, vec2, Align, Color32, Frame, Id, Layout, Margin, Rect, Sense, Ui,
     UiBuilder,
 };
 
@@ -25,11 +25,13 @@ use widgets::text_in;
 
 /// Por debajo de este ancho el panel va debajo del visor.
 const COMPACT: f32 = 760.0;
-const BAR_HEIGHT: f32 = 104.0;
+const BAR_HEIGHT: f32 = 88.0;
+/// Aire alrededor del visor.
+const GAP: f32 = 10.0;
 
 impl RnrApp {
     pub(crate) fn draw(&mut self, ui: &mut Ui) {
-        let p = Palette::new(self.theme, self.visual.preset);
+        let p = Palette::new(self.theme);
         let full = ui.max_rect();
         let compact = full.width() < COMPACT;
 
@@ -56,7 +58,7 @@ impl RnrApp {
             );
             (panel, content.with_max_y(edge))
         } else {
-            let width = (content.width() * 0.42).clamp(340.0, 480.0).round();
+            let width = (content.width() * 0.38).clamp(330.0, 440.0).round();
             let edge = content.left() + width * open;
             let panel = Rect::from_min_size(
                 egui::pos2(edge - width, content.top()),
@@ -65,13 +67,26 @@ impl RnrApp {
             (panel, content.with_min_x(edge))
         };
 
+        // Sin panel, el visor llega a los bordes de la ventana por igual.
+        let margin = egui::Margin {
+            left: if compact { GAP } else { GAP * (1.0 - open) } as i8,
+            right: GAP as i8,
+            top: if compact { GAP as i8 } else { 4 },
+            bottom: 0,
+        };
+        // En píxeles enteros, para que el redondeo tape justo las esquinas.
+        let free = (free - margin).round_to_pixels(ui.pixels_per_point());
         let scene = if self.fullscreen { full } else { free };
+        ui.painter().rect_filled(full, 0.0, p.base);
         self.draw_scene(ui, scene, free);
+        if !self.fullscreen {
+            round_corners(ui, scene, 14.0, p.base);
+        }
         if open > 0.0 {
             let visible = panel.intersect(content);
-            region(ui, panel, visible, p.surface, vec2(16.0, 14.0), |ui| self.draw_panel(ui, &p));
+            region(ui, panel, visible, p.base, vec2(16.0, 10.0), |ui| self.draw_panel(ui, &p));
         }
-        region(ui, bar, bar, p.rail, vec2(16.0, 8.0), |ui| self.draw_transport(ui, compact, &p));
+        region(ui, bar, bar, p.base, vec2(16.0, 8.0), |ui| self.draw_transport(ui, compact, &p));
         self.draw_notice(ui, free, &p);
     }
 
@@ -120,6 +135,8 @@ impl RnrApp {
         overlay.set_clip_rect(painter.clip_rect());
         match (self.queue.current(), self.started_at) {
             (None, _) => {
+                let logo = Rect::from_min_size(title.left_top() - vec2(0.0, 6.0), vec2(48.0, 48.0));
+                egui::Image::new(&self.logo).paint_at(&overlay, logo);
                 let hint = "Elige una canción para empezar";
                 text_in(&overlay, artist, hint, body(15.0), Color32::from_gray(190), Align::Min);
             }
@@ -129,8 +146,8 @@ impl RnrApp {
                 if alpha > 0.0 {
                     let white = Color32::from_white_alpha((alpha * 255.0) as u8);
                     let soft = Color32::from_white_alpha((alpha * 200.0) as u8);
-                    text_in(&overlay, title, &song.title, display(34.0), white, Align::Min);
-                    text_in(&overlay, artist, song.artist_label(), body(17.0), soft, Align::Min);
+                    text_in(&overlay, title, &song.title, display(30.0), white, Align::Min);
+                    text_in(&overlay, artist, song.artist_label(), body(15.0), soft, Align::Min);
                 }
             }
             _ => {}
@@ -204,6 +221,31 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
             renderer.paint(pass);
         }
     }
+}
+
+/// Redondea un área ya pintada, tapando sus esquinas con el fondo.
+fn round_corners(ui: &Ui, rect: Rect, radius: f32, fill: Color32) {
+    for (corner, sx, sy) in [
+        (rect.left_top(), 1.0, 1.0),
+        (rect.right_top(), -1.0, 1.0),
+        (rect.right_bottom(), -1.0, -1.0),
+        (rect.left_bottom(), 1.0, -1.0),
+    ] {
+        let center = corner + vec2(sx, sy) * radius;
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(corner, fill);
+        for i in 0..=12u32 {
+            let a = i as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
+            mesh.colored_vertex(center - radius * vec2(sx * a.cos(), sy * a.sin()), fill);
+            if i > 0 {
+                mesh.add_triangle(0, i, i + 1);
+            }
+        }
+        ui.painter().add(mesh);
+    }
+    // Suaviza el borde de la curva.
+    let stroke = egui::Stroke::new(1.5, fill);
+    ui.painter().rect_stroke(rect, radius, stroke, egui::StrokeKind::Middle);
 }
 
 /// Zona con fondo propio. `visible` recorta lo que aún no entra en pantalla.

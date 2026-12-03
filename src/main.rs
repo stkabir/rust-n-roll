@@ -40,6 +40,10 @@ fn main() -> eframe::Result {
         ])
         .with_min_inner_size([480.0, 480.0])
         .with_taskbar(true);
+    match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {
+        Ok(icon) => viewport = viewport.with_icon(icon),
+        Err(err) => log::warn!("Icono de la ventana: {err}"),
+    }
     if let (Some(x), Some(y)) = (cfg.window.x, cfg.window.y) {
         viewport = viewport.with_position([x, y]);
     }

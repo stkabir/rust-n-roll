@@ -1,76 +1,84 @@
-//! Colores, letras y estilo de los controles. El acento sale de la escena
-//! activa, con los mismos valores que usa Veeet.
+//! Colores, letras y estilo de los controles.
 
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle};
-use veeet::viz::VisualPreset;
 
 use crate::config::Theme;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
-    /// Navegación y barra de reproducción.
-    pub rail: Color32,
-    /// Fondo de las vistas.
-    pub surface: Color32,
-    /// Filas señaladas, botones y menús.
+    /// Fondo único de la ventana.
+    pub base: Color32,
+    /// Campos, menús y filas señaladas.
     pub raised: Color32,
     pub line: Color32,
     pub ink: Color32,
     pub muted: Color32,
     pub danger: Color32,
     pub accent: Color32,
+    /// Texto e iconos sobre el acento.
+    pub on_accent: Color32,
+    /// Lo que está sonando.
+    pub live: Color32,
+    /// Lo que está activo: pestaña, aleatorio, página abierta.
+    pub mark: Color32,
 }
 
+/// Rosa del logo: marca lo que está sonando.
+pub const PINK: Color32 = Color32::from_rgb(222, 93, 131);
+
 impl Palette {
-    pub fn new(theme: Theme, preset: VisualPreset) -> Self {
-        let accent = scene_accent(preset);
+    /// Colores del logo: azul para los controles y rosa solo para lo que suena.
+    /// La mostaza marca lo activo. El fondo es casi neutro.
+    pub fn new(theme: Theme) -> Self {
         match theme {
             Theme::Dark => Self {
-                rail: Color32::from_rgb(16, 26, 39),
-                surface: Color32::from_rgb(22, 34, 49),
-                raised: Color32::from_rgb(36, 53, 75),
-                line: Color32::from_rgb(49, 68, 93),
-                ink: Color32::from_rgb(234, 240, 247),
-                muted: Color32::from_rgb(157, 176, 198),
-                danger: Color32::from_rgb(255, 154, 143),
-                accent,
+                base: Color32::from_rgb(9, 14, 30),
+                raised: Color32::from_rgb(22, 31, 58),
+                line: Color32::from_rgb(46, 59, 98),
+                ink: Color32::from_rgb(238, 242, 252),
+                muted: Color32::from_rgb(150, 164, 198),
+                danger: Color32::from_rgb(255, 160, 150),
+                accent: Color32::from_rgb(100, 149, 237),
+                on_accent: Color32::from_rgb(9, 14, 30),
+                live: PINK,
+                mark: Color32::from_rgb(225, 173, 1),
             },
+            // En fondo claro el azul y el rosa del logo se ven pálidos.
             Theme::Light => Self {
-                rail: Color32::from_rgb(220, 231, 243),
-                surface: Color32::from_rgb(246, 249, 253),
-                raised: Color32::from_rgb(208, 223, 239),
-                line: Color32::from_rgb(176, 195, 215),
-                ink: Color32::from_rgb(20, 32, 46),
-                muted: Color32::from_rgb(76, 96, 119),
+                base: Color32::from_rgb(248, 250, 254),
+                raised: Color32::from_rgb(232, 238, 250),
+                line: Color32::from_rgb(197, 209, 236),
+                ink: Color32::from_rgb(11, 31, 75),
+                muted: Color32::from_rgb(82, 97, 135),
                 danger: Color32::from_rgb(179, 38, 30),
-                // Los acentos están pensados para fondo negro.
-                accent: accent.lerp_to_gamma(Color32::from_rgb(10, 50, 90), 0.45),
+                accent: Color32::from_rgb(45, 97, 199),
+                on_accent: Color32::WHITE,
+                live: Color32::from_rgb(190, 48, 94),
+                mark: Color32::from_rgb(140, 100, 0),
             },
         }
     }
 }
 
-fn scene_accent(preset: VisualPreset) -> Color32 {
-    let (r, g, b) = match preset {
-        VisualPreset::WavyForm3 => (96, 226, 255),
-        VisualPreset::WaveRing => (255, 178, 92),
-        VisualPreset::Alchemy => (110, 235, 170),
-        VisualPreset::Ambience => (178, 140, 255),
-        VisualPreset::Scope => (150, 255, 100),
-        VisualPreset::Niagara => (90, 225, 225),
-        VisualPreset::Windmill => (255, 140, 110),
-        VisualPreset::XMarks => (255, 214, 80),
-        VisualPreset::Particles => (255, 120, 200),
-        VisualPreset::Corona => (255, 170, 60),
-        VisualPreset::Spikes => (164, 235, 12),
-        VisualPreset::Sphere => (110, 160, 255),
-        VisualPreset::Gravity => (200, 120, 255),
-        VisualPreset::Plenoptic => (120, 190, 255),
-        VisualPreset::Attractor => (80, 230, 200),
+/// Pinta la barra de título de Windows con el fondo de la app (Windows 11).
+pub fn paint_caption(hwnd: isize, p: &Palette) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
     };
-    Color32::from_rgb(r, g, b)
+    for (attribute, color) in [(DWMWA_CAPTION_COLOR, p.base), (DWMWA_TEXT_COLOR, p.muted)] {
+        // COLORREF: 0x00BBGGRR.
+        let value = u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+        // SAFETY: la ventana es de este proceso y `value` vive durante la llamada.
+        let result = unsafe {
+            DwmSetWindowAttribute(HWND(hwnd as _), attribute, (&raw const value).cast(), 4)
+        };
+        if let Err(err) = result {
+            log::debug!("Color de la barra de título: {err}");
+        }
+    }
 }
 
 /// Outfit: títulos de vista y de canción.
@@ -120,10 +128,12 @@ pub fn apply(ctx: &egui::Context, theme: Theme, p: &Palette) {
         Theme::Dark => (egui::Theme::Dark, egui::Visuals::dark()),
         Theme::Light => (egui::Theme::Light, egui::Visuals::light()),
     };
-    v.panel_fill = p.surface;
+    v.panel_fill = p.base;
     v.window_fill = p.raised;
-    v.window_stroke = Stroke::new(1.0, p.line);
-    v.extreme_bg_color = p.rail;
+    v.window_stroke = Stroke::NONE;
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(12);
+    v.extreme_bg_color = p.raised;
     v.weak_text_color = Some(p.muted);
     v.selection.bg_fill = p.line;
     v.selection.stroke = Stroke::new(1.0, p.ink);
@@ -143,7 +153,7 @@ pub fn apply(ctx: &egui::Context, theme: Theme, p: &Palette) {
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::NONE;
         state.fg_stroke = Stroke::new(1.0, p.ink);
-        state.corner_radius = CornerRadius::same(6);
+        state.corner_radius = CornerRadius::same(8);
         state.expansion = 0.0;
     }
     // El foco de teclado se marca con el acento.
@@ -152,13 +162,13 @@ pub fn apply(ctx: &egui::Context, theme: Theme, p: &Palette) {
     ctx.set_theme(egui_theme);
     ctx.set_visuals_of(egui_theme, v);
     ctx.all_styles_mut(|style| {
-        style.text_styles.insert(TextStyle::Body, body(14.0));
-        style.text_styles.insert(TextStyle::Button, body(14.0));
+        style.text_styles.insert(TextStyle::Body, body(13.5));
+        style.text_styles.insert(TextStyle::Button, body(13.5));
         style.text_styles.insert(TextStyle::Small, body(12.0));
-        style.text_styles.insert(TextStyle::Heading, display(24.0));
+        style.text_styles.insert(TextStyle::Heading, display(20.0));
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
-        style.spacing.interact_size.y = 32.0;
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
+        style.spacing.interact_size.y = 30.0;
         style.spacing.slider_rail_height = 4.0;
     });
 }
