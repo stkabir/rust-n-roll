@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod art;
 mod config;
 mod engine;
 mod eq;
@@ -9,6 +10,7 @@ mod playlist;
 mod presets;
 mod queue;
 mod smtc;
+mod song;
 mod spotify;
 mod ui;
 
@@ -34,9 +36,9 @@ fn main() -> eframe::Result {
         .with_title("Rust'n'Roll")
         .with_inner_size([
             cfg.window.width.unwrap_or(1024.0).max(480.0),
-            cfg.window.height.unwrap_or(640.0).max(300.0),
+            cfg.window.height.unwrap_or(640.0).max(480.0),
         ])
-        .with_min_inner_size([480.0, 300.0])
+        .with_min_inner_size([480.0, 480.0])
         .with_taskbar(true);
     if let (Some(x), Some(y)) = (cfg.window.x, cfg.window.y) {
         viewport = viewport.with_position([x, y]);

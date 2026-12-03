@@ -74,6 +74,8 @@ pub struct Config {
     pub music_folders: Vec<String>,
     /// Client ID de la app de Spotify del usuario (Developer Dashboard).
     pub spotify_client_id: Option<String>,
+    /// Canción actual dentro de la última cola.
+    pub session_index: usize,
     pub eq: EqCfg,
     pub window: WindowCfg,
 }
@@ -88,6 +90,7 @@ impl Default for Config {
             last_dir: None,
             music_folders: Vec::new(),
             spotify_client_id: None,
+            session_index: 0,
             eq: EqCfg::default(),
             window: WindowCfg::default(),
         }

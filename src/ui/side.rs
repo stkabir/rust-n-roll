@@ -1,78 +1,69 @@
-//! Panel lateral: cola, ecualizador o escenas del visor.
+//! Páginas del panel: cola, ecualizador y escenas del visor.
 
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, vec2, Align, Layout, Rect, Slider, Ui};
 
+use super::songs::{song_list, SongAction, SongList};
 use super::theme::{body, display, slider_colors, Palette};
-use super::widgets::{empty, fmt_time, icon_button, row, rows, text_in, Icon};
-use crate::app::{RnrApp, SidePanel};
+use super::widgets::{empty, icon_button, row, scroll_rows, text_in, Icon, ROW_HEIGHT};
+use crate::app::{song_count, Panel, RnrApp, Undo};
 use crate::eq::{preset_gains, EQ_LABELS, EQ_RANGE};
 use crate::presets;
 
 impl RnrApp {
-    pub(super) fn draw_side(&mut self, ui: &mut Ui, p: &Palette) {
-        let Some(panel) = self.side else {
-            return;
-        };
-        let title = match panel {
-            SidePanel::Queue => "Cola",
-            SidePanel::Equalizer => "Ecualizador",
-            SidePanel::Scenes => "Escenas",
-        };
+    /// Encabezado con regreso a la biblioteca.
+    pub(super) fn panel_title(&mut self, ui: &mut Ui, title: &str, p: &Palette) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).font(display(18.0)));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, Icon::Close, "Cerrar", false, p).clicked() {
-                    self.side = None;
-                }
-            });
+            if icon_button(ui, Icon::Back, "Volver a la biblioteca", false, p).clicked() {
+                self.panel = Panel::Library;
+            }
+            ui.label(egui::RichText::new(title).font(display(20.0)));
         });
-        match panel {
-            SidePanel::Queue => self.draw_queue(ui, p),
-            SidePanel::Equalizer => self.draw_equalizer(ui, p),
-            SidePanel::Scenes => self.draw_scenes(ui, p),
+    }
+
+    pub(super) fn draw_queue(&mut self, ui: &mut Ui, p: &Palette) {
+        self.panel_title(ui, "Cola", p);
+        if self.queue.items().is_empty() {
+            empty(ui, "Agrega canciones desde la biblioteca.", p);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let field = egui::TextEdit::singleline(&mut self.list_name)
+                .hint_text("Nombre de la lista")
+                .desired_width(ui.available_width() - 190.0);
+            let enter = ui.add(field).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Guardar").clicked() || enter {
+                self.save_queue();
+            }
+            if ui.button("Vaciar").clicked() {
+                let removed = self.queue.items().len() - 1;
+                let undo = Undo::Queue(self.queue.snapshot());
+                self.queue.clear();
+                self.notify_undo(format!("Se quitaron {}.", song_count(removed)), undo);
+            }
+        });
+        let list = SongList {
+            id: "queue",
+            songs: self.queue.items(),
+            current_index: self.queue.index(),
+            current_id: None,
+            split: None,
+            queue: true,
+        };
+        match song_list(ui, list, &mut self.art, p) {
+            // Ya está en la cola: solo cambiar de canción.
+            Some(SongAction::Play(i)) => {
+                self.queue.select(i);
+                self.play_current(false);
+            }
+            Some(action) => self.on_song(action, self.queue.items().to_vec()),
+            None => {}
         }
     }
 
-    fn draw_queue(&mut self, ui: &mut Ui, p: &Palette) {
-        let mut clicked = None;
-        if self.spotify.playing {
-            let spotify = &self.spotify;
-            rows(ui, "queue", spotify.queue.len(), |ui, i| {
-                let item = &spotify.queue[i];
-                let end = fmt_time(item.duration_ms as f32 / 1000.0);
-                if row(ui, &item.title, "", &end, i == spotify.index, p).clicked() {
-                    clicked = Some(i);
-                }
-            });
-            if let Some(i) = clicked {
-                self.play_spotify(i, true);
-            }
-            return;
-        }
-        if self.queue.len() == 0 {
-            empty(ui, "La cola está vacía.", p);
-            return;
-        }
-        if ui.button("Vaciar cola").clicked() {
-            self.queue.clear();
-            return;
-        }
-        let queue = &self.queue;
-        rows(ui, "queue", queue.len(), |ui, i| {
-            let name = queue.items()[i].file_stem().unwrap_or_default().to_string_lossy();
-            if row(ui, &name, "", "", queue.current_index() == Some(i), p).clicked() {
-                clicked = Some(i);
-            }
-        });
-        if let Some(i) = clicked {
-            let ctx = ui.ctx().clone();
-            self.play_list(&ctx, self.queue.items().to_vec(), i);
-        }
-    }
-
-    fn draw_equalizer(&mut self, ui: &mut Ui, p: &Palette) {
+    pub(super) fn draw_equalizer(&mut self, ui: &mut Ui, p: &Palette) {
+        self.panel_title(ui, "Ecualizador", p);
         let Some(eq) = self.engine.as_ref().map(|e| e.eq()) else {
             empty(ui, "No hay dispositivo de audio.", p);
             return;
@@ -121,14 +112,16 @@ impl RnrApp {
         }
     }
 
-    fn draw_scenes(&mut self, ui: &mut Ui, p: &Palette) {
+    pub(super) fn draw_scenes(&mut self, ui: &mut Ui, p: &Palette) {
+        self.panel_title(ui, "Escenas", p);
         if ui.button("Buscar escenas nuevas").clicked() {
             self.rescan_presets();
         }
         let mut clicked = None;
-        rows(ui, "scenes", self.presets.len(), |ui, i| {
+        scroll_rows(ui, "scenes", ROW_HEIGHT, self.presets.len(), |ui, i| {
             let entry = &self.presets[i];
-            let current = self.active_preset_id.as_ref() == Some(&entry.id);
+            // Sin elección guardada se usa la primera, la de fábrica.
+            let current = self.active_preset_id.as_ref().map_or(i == 0, |id| *id == entry.id);
             // El motor solo aporta si el nombre no lo dice ya.
             let engine = presets::engine_label(&entry.cfg);
             let detail = if entry.name.contains(engine) { "" } else { engine };

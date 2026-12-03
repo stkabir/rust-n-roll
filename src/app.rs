@@ -1,42 +1,83 @@
 //! Estado de la app y reproducción. La interfaz vive en `ui`.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use lofty::file::TaggedFileExt;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use veeet::viz::{AnalysisFrame, AnalysisSettings, Analyzer, VisualCfg, VisualPreset};
 
+use crate::art::{self, ArtCache};
 use crate::config::{Config, Theme};
-use crate::engine::{Engine, TrackInfo};
+use crate::engine::Engine;
 use crate::eq::EQ_RANGE;
 use crate::library::{self, ScanEvent};
+use crate::playlist;
 use crate::presets::{self, PresetEntry};
-use crate::queue::Queue;
+use crate::queue::{Queue, Snapshot};
 use crate::smtc::{Smtc, SmtcCommand};
+use crate::song::{self, fold, Album, Song};
 use crate::spotify::{Spotify, Update};
 use crate::ui::theme::{self, Palette};
 
 const TICK: Duration = Duration::from_millis(16);
+/// Espera tras la última tecla antes de buscar en el catálogo.
+const SEARCH_DELAY: Duration = Duration::from_millis(350);
+/// Lo que falta por sonar cuando Spotify avisa que terminó una canción.
+const SPOTIFY_TAIL: Duration = Duration::from_millis(350);
 
-/// Vista activa de la barra de navegación.
+/// Página del panel. El visor se ve siempre, al lado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum View {
-    NowPlaying,
+pub(crate) enum Panel {
     Library,
-    Playlists,
-    Spotify,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SidePanel {
     Queue,
     Equalizer,
     Scenes,
+    Sources,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tab {
+    Songs,
+    Albums,
+    Playlists,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum PlaylistSource {
+    Liked,
+    Spotify(String),
+    File(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Playlist {
+    pub name: String,
+    pub art: Option<String>,
+    pub source: PlaylistSource,
+}
+
+/// Álbum o lista abierta en la biblioteca.
+pub(crate) struct Opened {
+    pub title: String,
+    pub detail: String,
+    /// URI de la playlist que se está cargando.
+    pub uri: Option<String>,
+    /// `None` mientras carga.
+    pub songs: Option<Vec<Song>>,
+}
+
+pub(crate) enum Undo {
+    Queue(Snapshot),
+    Playlist(PathBuf, Vec<u8>),
+}
+
+pub(crate) struct Notice {
+    pub text: String,
+    pub since: Instant,
+    pub undo: Option<Undo>,
 }
 
 pub struct RnrApp {
@@ -53,25 +94,47 @@ pub struct RnrApp {
 
     // Reproducción.
     pub(crate) queue: Queue,
-    pub(crate) track: Option<TrackInfo>,
-    /// Pista actual, local o de Spotify: (título, artista, álbum).
-    pub(crate) now_meta: Option<(String, String, String)>,
-    pub(crate) cover: Option<egui::TextureHandle>,
-    /// Portada cruda, para la miniatura de SMTC.
-    cover_bytes: Option<Vec<u8>>,
+    pub(crate) spotify: Spotify,
+    /// Duración leída del archivo que suena.
+    file_duration: Option<Duration>,
     wants_play: bool,
+    /// Arranque pendiente, mientras termina de sonar la canción anterior.
+    play_at: Option<Instant>,
+    pub(crate) started_at: Option<Instant>,
     pub(crate) volume: f32,
     pub(crate) muted: bool,
     /// Posición elegida mientras se arrastra la barra de progreso.
     pub(crate) seek_value: Option<f32>,
-    pub(crate) spotify: Spotify,
     smtc: Option<(Smtc, mpsc::Receiver<SmtcCommand>)>,
     smtc_time_at: Instant,
+    /// Portada original de la canción actual, para SMTC.
+    cover_tx: mpsc::Sender<(String, Vec<u8>)>,
+    cover_rx: mpsc::Receiver<(String, Vec<u8>)>,
+
+    // Biblioteca.
+    pub(crate) music_folders: Vec<String>,
+    library: Option<library::Library>,
+    scan_rx: Option<mpsc::Receiver<ScanEvent>>,
+    pub(crate) scan_progress: Option<(usize, usize)>,
+    pub(crate) library_dirty: bool,
+    pub(crate) songs: Vec<Song>,
+    pub(crate) albums: Vec<Album>,
+    pub(crate) playlists: Vec<Playlist>,
+    pub(crate) search: String,
+    /// Resultados: primero la biblioteca; desde `found_split`, el catálogo.
+    pub(crate) found: Vec<Song>,
+    pub(crate) found_split: usize,
+    search_at: Option<Instant>,
 
     // Interfaz.
-    pub(crate) view: View,
-    pub(crate) side: Option<SidePanel>,
-    pub(crate) notice: Option<(String, Instant)>,
+    pub(crate) art: ArtCache,
+    pub(crate) panel: Panel,
+    pub(crate) panel_open: bool,
+    pub(crate) tab: Tab,
+    pub(crate) opened: Option<Opened>,
+    pub(crate) focus_search: bool,
+    pub(crate) list_name: String,
+    pub(crate) notice: Option<Notice>,
     pub(crate) theme: Theme,
     /// Tema y escena con los que se aplicó el estilo vigente.
     styled: Option<(Theme, VisualPreset)>,
@@ -80,22 +143,6 @@ pub struct RnrApp {
     last_dir: Option<String>,
     window_size: [f32; 2],
     window_pos: Option<[f32; 2]>,
-
-    // Biblioteca y listas.
-    pub(crate) music_folders: Vec<String>,
-    pub(crate) library: Option<library::Library>,
-    scan_rx: Option<mpsc::Receiver<ScanEvent>>,
-    pub(crate) scan_progress: Option<(usize, usize)>,
-    pub(crate) library_dirty: bool,
-    pub(crate) track_cache: Vec<library::Track>,
-    pub(crate) album_cache: Vec<library::Album>,
-    pub(crate) search: String,
-    pub(crate) album_filter: Option<(String, String)>,
-    pub(crate) lib_mode_albums: bool,
-    pub(crate) cover_cache: HashMap<String, Option<egui::TextureHandle>>,
-    pub(crate) playlists_dirty: bool,
-    pub(crate) playlist_list: Vec<(String, PathBuf)>,
-    pub(crate) confirm_delete: Option<(String, PathBuf)>,
 }
 
 impl RnrApp {
@@ -144,6 +191,8 @@ impl RnrApp {
         let library = library::Library::open(&Config::dir().join("library.db"))
             .inspect_err(|err| log::error!("No se pudo abrir library.db: {err:#}"))
             .ok();
+        // La última cola, en pausa.
+        let session = playlist::load(&session_path()).unwrap_or_default();
 
         // SMTC: enganchar a la ventana de la app.
         let hwnd = cc.window_handle().ok().and_then(|h| match h.as_raw() {
@@ -155,6 +204,7 @@ impl RnrApp {
                 .inspect_err(|err| log::warn!("SMTC no disponible: {err:#}"))
                 .ok()
         });
+        let (cover_tx, cover_rx) = mpsc::channel();
 
         let mut app = Self {
             analyzer: Analyzer::new(engine.as_ref().map_or(48_000, |e| e.output_rate())),
@@ -166,20 +216,38 @@ impl RnrApp {
             presets_root_cfg: config.presets_root,
             scene_time: 0.0,
             scene_size: egui::Vec2::ZERO,
-            queue: Queue::new(),
-            track: None,
-            now_meta: None,
-            cover: None,
-            cover_bytes: None,
+            queue: Queue::new(session, config.session_index),
+            spotify: Spotify::new(config.spotify_client_id),
+            file_duration: None,
             wants_play: false,
+            play_at: None,
+            started_at: None,
             volume: config.volume.clamp(0.0, 1.0),
             muted: false,
             seek_value: None,
-            spotify: Spotify::new(config.spotify_client_id),
             smtc,
             smtc_time_at: Instant::now(),
-            view: View::NowPlaying,
-            side: None,
+            cover_tx,
+            cover_rx,
+            music_folders: config.music_folders,
+            library,
+            scan_rx: None,
+            scan_progress: None,
+            library_dirty: true,
+            songs: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+            search: String::new(),
+            found: Vec::new(),
+            found_split: 0,
+            search_at: None,
+            art: ArtCache::new(),
+            panel: Panel::Library,
+            panel_open: true,
+            tab: Tab::Songs,
+            opened: None,
+            focus_search: false,
+            list_name: String::new(),
             notice: None,
             theme: config.theme,
             styled: None,
@@ -191,20 +259,6 @@ impl RnrApp {
                 config.window.height.unwrap_or(640.0),
             ],
             window_pos: config.window.x.zip(config.window.y).map(|(x, y)| [x, y]),
-            music_folders: config.music_folders,
-            library,
-            scan_rx: None,
-            scan_progress: None,
-            library_dirty: true,
-            track_cache: Vec::new(),
-            album_cache: Vec::new(),
-            search: String::new(),
-            album_filter: None,
-            lib_mode_albums: true,
-            cover_cache: HashMap::new(),
-            playlists_dirty: true,
-            playlist_list: Vec::new(),
-            confirm_delete: None,
         };
         if !app.music_folders.is_empty() {
             app.start_scan();
@@ -215,14 +269,30 @@ impl RnrApp {
     /// Muestra un aviso breve en la interfaz.
     pub(crate) fn notify(&mut self, text: String) {
         log::info!("{text}");
-        self.notice = Some((text, Instant::now()));
+        self.notice = Some(Notice { text, since: Instant::now(), undo: None });
+    }
+
+    pub(crate) fn notify_undo(&mut self, text: String, undo: Undo) {
+        self.notice = Some(Notice { text, since: Instant::now(), undo: Some(undo) });
+    }
+
+    pub(crate) fn undo(&mut self, undo: Undo) {
+        match undo {
+            Undo::Queue(snapshot) => self.queue.restore(snapshot),
+            Undo::Playlist(path, bytes) => {
+                if let Err(err) = std::fs::write(path, bytes) {
+                    self.notify(format!("No se pudo recuperar la lista: {err}"));
+                }
+                self.library_dirty = true;
+            }
+        }
     }
 
     fn tick(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
         let now = Instant::now();
 
-        // Cualquier entrada de input retrasa el auto-ocultado del visor.
+        // Cualquier entrada de input retrasa el auto-ocultado de los controles.
         if ctx.input(|i| !i.events.is_empty()) {
             self.last_input = now;
         }
@@ -233,16 +303,15 @@ impl RnrApp {
         }
 
         // Geometría de la ventana, para recordar posición y tamaño.
-        if let Some(window) = frame.winit_window() {
+        if !self.fullscreen
+            && let Some(window) = frame.winit_window()
+        {
             let ppp = ctx.pixels_per_point() as f64;
             let size = window.inner_size().to_logical::<f32>(ppp);
             self.window_size = [size.width, size.height];
-            let pos = window.outer_position().ok().map(|p| {
-                let pos = p.to_logical::<f32>(ppp);
-                [pos.x, pos.y]
-            });
-            if pos.is_some() {
-                self.window_pos = pos;
+            if let Ok(pos) = window.outer_position() {
+                let pos = pos.to_logical::<f32>(ppp);
+                self.window_pos = Some([pos.x, pos.y]);
             }
         }
 
@@ -256,37 +325,30 @@ impl RnrApp {
             } else {
                 self.analyzer.push_samples(&samples);
             }
-
             engine.set_volume(if self.muted { 0.0 } else { self.volume });
         }
 
-        // Auto-avance: la pista local terminó por sí sola (Spotify avisa con
-        // sus propios eventos).
-        if !self.spotify.playing
+        // El archivo terminó por sí solo (Spotify avisa con sus eventos).
+        if !self.spotify.is_active()
             && self.is_playing()
             && self.engine.as_ref().is_some_and(|e| e.ended())
         {
-            match self.queue.next(true) {
-                Some(path) => self.play_path(ctx, &path),
-                None => self.finish(),
-            }
+            self.advance();
+        }
+        if self.play_at.is_some_and(|at| now >= at) {
+            self.play_current(false);
         }
 
-        self.poll_scan_events();
-        self.poll_spotify(ctx);
-        self.poll_smtc(ctx);
-
-        // Estado y posición hacia SMTC, con un ritmo moderado.
-        if let Some((smtc, _)) = &self.smtc
-            && self.now_meta.is_some()
-            && self.smtc_time_at.elapsed() >= Duration::from_millis(400)
-        {
-            self.smtc_time_at = now;
-            smtc.update_status(
-                self.is_playing(),
-                Duration::from_secs_f32(self.duration_secs().unwrap_or(0.0)),
-                Duration::from_secs_f32(self.position_secs()),
-            );
+        self.poll_scan();
+        self.poll_spotify();
+        self.poll_smtc();
+        self.art.poll(ctx);
+        if self.library_dirty {
+            self.rebuild_library();
+        }
+        if self.search_at.is_some_and(|at| now >= at) {
+            self.search_at = None;
+            self.spotify.search(self.search.trim().to_owned());
         }
 
         let settings = AnalysisSettings {
@@ -325,257 +387,81 @@ impl RnrApp {
         ctx.request_repaint_after(TICK);
     }
 
-    fn poll_scan_events(&mut self) {
-        let mut finished: Option<(usize, usize)> = None;
-        let mut errored: Option<String> = None;
-        let mut progress: Option<(usize, usize)> = None;
-        let mut disconnected = false;
-        if let Some(rx) = &self.scan_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(ScanEvent::Progress(a, b)) => progress = Some((a, b)),
-                    Ok(ScanEvent::Done(added, removed)) => {
-                        finished = Some((added, removed));
-                        break;
-                    }
-                    Ok(ScanEvent::Error(err)) => {
-                        errored = Some(err);
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(p) = progress {
-            self.scan_progress = Some(p);
-        }
-        if let Some((added, removed)) = finished {
-            log::info!("Escaneo listo: +{added} actualizadas, -{removed} quitadas");
-            self.scan_rx = None;
-            self.scan_progress = None;
-            self.library_dirty = true;
-        }
-        if let Some(err) = errored {
-            log::error!("Escaneo: {err}");
-            self.scan_rx = None;
-            self.scan_progress = None;
-        }
-        if disconnected {
-            self.scan_rx = None;
-        }
+    // ——— Reproducción ————————————————————————————————————————————
+
+    /// Reemplaza la cola y reproduce desde `start`.
+    pub(crate) fn play_list(&mut self, songs: Vec<Song>, start: usize) {
+        self.queue.play_from(songs, start);
+        self.play_current(false);
     }
 
-    // ——— Spotify ——————————————————————————————————————————————
-
-    fn poll_spotify(&mut self, ctx: &egui::Context) {
-        for update in self.spotify.poll() {
-            match update {
-                Update::Advance => {
-                    let len = self.spotify.queue.len();
-                    match self.queue.next_index(Some(self.spotify.index), len, true) {
-                        Some(i) => self.play_spotify(i, false),
-                        None => {
-                            self.spotify.playing = false;
-                            self.finish();
-                        }
-                    }
-                }
-                Update::Cover(bytes) => {
-                    self.cover = texture(ctx, "cover", &bytes);
-                    self.cover_bytes = Some(bytes);
-                    self.publish_track();
-                }
-                Update::Stopped => {
-                    if let Some(engine) = &self.engine {
-                        engine.stop();
-                    }
-                    self.finish();
-                }
-                Update::Notice(text) => self.notify(text),
-            }
-        }
-    }
-
-    /// Reproduce la canción `i` de la cola de Spotify. `flush` corta lo que
-    /// suena; sin él, la anterior termina completa.
-    pub(crate) fn play_spotify(&mut self, i: usize, flush: bool) {
+    /// Reproduce la canción actual de la cola, sea archivo o de Spotify.
+    /// `gapless` deja terminar la anterior, si ambas son de Spotify.
+    pub(crate) fn play_current(&mut self, gapless: bool) {
+        self.play_at = None;
+        let Some(song) = self.queue.current().cloned() else {
+            return;
+        };
         let Some(engine) = &self.engine else {
             self.notify("No hay dispositivo de audio.".into());
             return;
         };
-        let Some(ring) = self.spotify.play(i, flush) else {
-            return;
-        };
-        if flush {
-            engine.play_spotify(ring);
-        }
-        self.track = None;
-        self.cover = None;
-        self.cover_bytes = None;
-        self.now_meta = self
-            .spotify
-            .now()
-            .map(|t| (t.title.clone(), t.artists.clone(), t.album.clone()));
-        self.started();
-    }
-
-    // ——— Controles del sistema y del teclado ——————————————————————
-
-    fn poll_smtc(&mut self, ctx: &egui::Context) {
-        let commands: Vec<SmtcCommand> = self
-            .smtc
-            .as_ref()
-            .map(|(_, rx)| rx.try_iter().collect())
-            .unwrap_or_default();
-        for command in commands {
-            match command {
-                SmtcCommand::Play if !self.is_playing() => self.toggle_play(ctx),
-                SmtcCommand::Pause if self.is_playing() => self.toggle_play(ctx),
-                SmtcCommand::Play | SmtcCommand::Pause => {}
-                SmtcCommand::Next => self.skip_next(ctx),
-                SmtcCommand::Previous => self.skip_prev(ctx),
+        if song.is_spotify() {
+            let flush = !(gapless && self.spotify.is_active());
+            let Some(ring) = self.spotify.load(&song.id, flush) else {
+                self.notify("No se pudo conectar con Spotify.".into());
+                return;
+            };
+            if flush {
+                engine.play_spotify(ring);
             }
-        }
-    }
-
-    /// Publica en SMTC la pista actual.
-    fn publish_track(&self) {
-        if let (Some((smtc, _)), Some((title, artist, album))) = (&self.smtc, &self.now_meta) {
-            let duration = self.duration_secs().map(Duration::from_secs_f32);
-            smtc.update_track(title, artist, album, self.cover_bytes.as_deref(), duration);
-        }
-    }
-
-    pub(crate) fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
-        self.fullscreen = on;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
-    }
-
-    fn handle_keys(&mut self, ctx: &egui::Context) {
-        // F11 y Esc aplican siempre.
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-            self.set_fullscreen(ctx, !self.fullscreen);
-        }
-        if self.fullscreen && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.set_fullscreen(ctx, false);
-        }
-
-        // Mientras se escribe (TextEdit enfocado), los atajos de letras se
-        // desactivan para no interferir con el texto.
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-
-        // Space sobre un botón enfocado: soltar el foco para que no dispare
-        // el botón y el toggle a la vez.
-        if ctx.input(|i| i.key_pressed(egui::Key::Space))
-            && let Some(id) = ctx.memory(|mem| mem.focused())
-        {
-            ctx.memory_mut(|mem| mem.surrender_focus(id));
-        }
-        if ctx.input(|i| {
-            i.key_pressed(egui::Key::Space) && !i.modifiers.any()
-        }) {
-            self.toggle_play(ctx);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.ctrl) {
-            self.open_file(ctx);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::N) && !i.modifiers.any()) {
-            self.skip_next(ctx);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::B) && !i.modifiers.any()) {
-            self.skip_prev(ctx);
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::M) && !i.modifiers.any()) {
-            self.muted = !self.muted;
-        }
-    }
-
-    fn handle_drops(&mut self, ctx: &egui::Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if dropped.is_empty() {
-            return;
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
-        for path in dropped {
-            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml")) {
-                if let Some(entry) = presets::parse_file(&path, presets::Origin::Market) {
-                    self.apply_preset(entry);
+            self.file_duration = None;
+        } else {
+            match engine.play_file(Path::new(&song.id)) {
+                Ok(duration) => {
+                    self.spotify.stop();
+                    self.file_duration = duration;
                 }
-                continue;
-            }
-            files.push(path);
-        }
-        if files.is_empty() {
-            return;
-        }
-        if let Some(start) = self.queue.add(files)
-            && !self.wants_play
-        {
-            self.play_list(ctx, self.queue.items().to_vec(), start);
-        }
-    }
-
-    // ——— Reproducción ————————————————————————————————————————————
-
-    /// Reemplaza la cola y reproduce desde `start`.
-    pub(crate) fn play_list(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, start: usize) {
-        self.queue.play_from(paths, Some(start));
-        if let Some(path) = self.queue.current().cloned() {
-            self.play_path(ctx, &path);
-        }
-    }
-
-    fn play_path(&mut self, ctx: &egui::Context, path: &Path) {
-        let result = match &self.engine {
-            Some(engine) => engine.play_file(path),
-            None => Err(anyhow::anyhow!("no hay dispositivo de audio")),
-        };
-        match result {
-            Ok(info) => {
-                self.spotify.stop();
-                self.track = Some(info);
-                self.cover_bytes = embedded_cover(path);
-                self.cover = self.cover_bytes.as_ref().and_then(|b| texture(ctx, "cover", b));
-                self.now_meta = Some(self.lookup_meta(path));
-                self.started();
-            }
-            Err(err) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.notify(format!("No se pudo reproducir {name}: {err:#}"));
-                if self.engine.as_ref().is_none_or(|e| e.ended()) {
+                Err(err) => {
+                    engine.stop();
+                    self.spotify.stop();
                     self.wants_play = false;
+                    self.notify(format!("No se pudo reproducir \"{}\": {err:#}", song.title));
+                    return;
                 }
             }
         }
-    }
-
-    /// Arrancó una pista nueva.
-    fn started(&mut self) {
         self.wants_play = true;
         self.seek_value = None;
-        self.publish_track();
+        self.started_at = Some(Instant::now());
+        self.publish_song(None);
+        self.save_session();
+
+        if let Some(key) = song.art {
+            let tx = self.cover_tx.clone();
+            std::thread::spawn(move || {
+                if let Some(bytes) = art::load(&key) {
+                    let _ = tx.send((song.id, bytes));
+                }
+            });
+        }
+    }
+
+    /// La canción terminó: seguir con la que toque.
+    fn advance(&mut self) {
+        let was_spotify = self.spotify.is_active();
+        match self.queue.next(true).map(Song::is_spotify) {
+            // Los últimos milisegundos de Spotify siguen sonando.
+            Some(false) if was_spotify => self.play_at = Some(Instant::now() + SPOTIFY_TAIL),
+            Some(_) => self.play_current(true),
+            None => self.finish(),
+        }
     }
 
     /// Se terminó la música.
     fn finish(&mut self) {
         self.wants_play = false;
-        self.track = None;
-        self.now_meta = None;
-        self.cover = None;
-        self.cover_bytes = None;
+        self.spotify.stop();
         if let Some((smtc, _)) = &self.smtc {
             smtc.clear();
         }
@@ -585,22 +471,28 @@ impl RnrApp {
         self.wants_play && self.engine.as_ref().is_some_and(|e| !e.is_paused())
     }
 
-    pub(crate) fn duration_secs(&self) -> Option<f32> {
-        match self.spotify.now() {
-            Some(item) => Some(item.duration_ms as f32 / 1000.0),
-            None => self.track.as_ref()?.duration.map(|d| d.as_secs_f32()),
+    pub(crate) fn duration_secs(&self) -> f32 {
+        match self.file_duration {
+            Some(duration) => duration.as_secs_f32(),
+            None => self.queue.current().map_or(0.0, |s| s.duration),
         }
     }
 
     pub(crate) fn position_secs(&self) -> f32 {
-        if self.spotify.playing {
-            return self.spotify.position_ms as f32 / 1000.0;
+        if !self.wants_play {
+            0.0
+        } else if self.spotify.is_active() {
+            self.spotify.position_ms as f32 / 1000.0
+        } else {
+            self.engine.as_ref().map_or(0.0, |e| e.position().as_secs_f32())
         }
-        self.engine.as_ref().map_or(0.0, |e| e.position().as_secs_f32())
     }
 
     pub(crate) fn seek(&mut self, secs: f32) {
-        if self.spotify.playing {
+        if !self.wants_play {
+            return;
+        }
+        if self.spotify.is_active() {
             self.spotify.seek((secs * 1000.0) as u32);
         } else if let Some(engine) = &self.engine
             && let Err(err) = engine.seek(Duration::from_secs_f32(secs))
@@ -610,14 +502,9 @@ impl RnrApp {
     }
 
     /// Pausar rodio también frena a Spotify: su anillo deja de vaciarse.
-    pub(crate) fn toggle_play(&mut self, ctx: &egui::Context) {
+    pub(crate) fn toggle_play(&mut self) {
         if !self.wants_play {
-            // Nada en curso: retomar la última cola.
-            if let Some(path) = self.queue.current().cloned() {
-                self.play_path(ctx, &path);
-            } else {
-                self.play_spotify(self.spotify.index, true);
-            }
+            self.play_current(false);
         } else if let Some(engine) = &self.engine {
             if engine.is_paused() {
                 engine.play();
@@ -627,49 +514,375 @@ impl RnrApp {
         }
     }
 
-    pub(crate) fn skip_next(&mut self, ctx: &egui::Context) {
-        if self.spotify.playing {
-            let len = self.spotify.queue.len();
-            if let Some(i) = self.queue.next_index(Some(self.spotify.index), len, false) {
-                self.play_spotify(i, true);
+    pub(crate) fn skip_next(&mut self) {
+        if self.queue.next(false).is_some() {
+            self.play_current(false);
+        }
+    }
+
+    /// Vuelve al inicio de la canción; si va empezando, pasa a la anterior.
+    pub(crate) fn skip_prev(&mut self) {
+        if self.position_secs() > 3.0 {
+            self.seek(0.0);
+        } else {
+            self.queue.prev();
+            self.play_current(false);
+        }
+    }
+
+    fn poll_spotify(&mut self) {
+        for update in self.spotify.poll() {
+            match update {
+                Update::Library => self.library_dirty = true,
+                Update::Playlist(uri, songs) => {
+                    let Some(opened) = self.opened.as_mut().filter(|o| o.uri == Some(uri)) else {
+                        continue;
+                    };
+                    match songs {
+                        Ok(songs) => {
+                            opened.detail = song_count(songs.len());
+                            opened.songs = Some(songs);
+                        }
+                        Err(err) => {
+                            let text = format!("No se pudo abrir \"{}\": {err}", opened.title);
+                            self.opened = None;
+                            self.notify(text);
+                        }
+                    }
+                }
+                Update::Search(text, songs) => {
+                    if text == self.search.trim() {
+                        self.found.truncate(self.found_split);
+                        let known: Vec<&str> = self.songs.iter().map(|s| s.id.as_str()).collect();
+                        self.found
+                            .extend(songs.into_iter().filter(|s| !known.contains(&s.id.as_str())));
+                    }
+                }
+                Update::Ended => self.advance(),
+                Update::Unavailable(give_up) => {
+                    let title = self.queue.current().map_or("", |s| &s.title).to_owned();
+                    if give_up {
+                        self.finish();
+                        self.notify(
+                            "Spotify no entregó las últimas canciones. Revisa tu conexión y que \
+                             la cuenta sea Premium."
+                                .into(),
+                        );
+                    } else {
+                        self.notify(format!("\"{title}\" no está disponible en Spotify."));
+                        self.advance();
+                    }
+                }
+                Update::Disconnected(msg) => {
+                    if let Some(engine) = &self.engine {
+                        engine.stop();
+                    }
+                    self.finish();
+                    self.notify(format!("Spotify se desconectó: {msg}"));
+                }
+                Update::Notice(text) => self.notify(text),
             }
-        } else if let Some(path) = self.queue.next(false) {
-            self.play_path(ctx, &path);
         }
     }
 
-    pub(crate) fn skip_prev(&mut self, ctx: &egui::Context) {
-        if self.spotify.playing {
-            self.play_spotify(self.spotify.index.saturating_sub(1), true);
-        } else if let Some(path) = self.queue.prev() {
-            self.play_path(ctx, &path);
-        }
-    }
+    // ——— Controles del sistema y del teclado ——————————————————————
 
-    /// Metadatos de la pista: tags de la biblioteca si la conoce, o el
-    /// nombre del archivo como respaldo.
-    fn lookup_meta(&self, path: &Path) -> (String, String, String) {
-        let path_str = path.to_string_lossy();
-        if let Some(lib) = &self.library
-            && let Some(t) = lib.track_by_path(&path_str)
-            && !t.title.trim().is_empty()
+    fn poll_smtc(&mut self) {
+        if let Ok((id, bytes)) = self.cover_rx.try_recv()
+            && self.queue.current().is_some_and(|s| s.id == id)
         {
-            return (t.title, t.artist, t.album);
+            self.publish_song(Some(&bytes));
         }
-        let title = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Sin título".to_string());
-        (title, "Artista desconocido".to_string(), "Álbum desconocido".to_string())
+        let commands: Vec<SmtcCommand> = self
+            .smtc
+            .as_ref()
+            .map(|(_, rx)| rx.try_iter().collect())
+            .unwrap_or_default();
+        for command in commands {
+            match command {
+                SmtcCommand::Play if !self.is_playing() => self.toggle_play(),
+                SmtcCommand::Pause if self.is_playing() => self.toggle_play(),
+                SmtcCommand::Play | SmtcCommand::Pause => {}
+                SmtcCommand::Next => self.skip_next(),
+                SmtcCommand::Previous => self.skip_prev(),
+            }
+        }
+        // Estado y posición, con un ritmo moderado.
+        if let Some((smtc, _)) = &self.smtc
+            && self.wants_play
+            && self.smtc_time_at.elapsed() >= Duration::from_millis(400)
+        {
+            self.smtc_time_at = Instant::now();
+            smtc.update_status(
+                self.is_playing(),
+                Duration::from_secs_f32(self.duration_secs()),
+                Duration::from_secs_f32(self.position_secs()),
+            );
+        }
     }
 
-    pub(crate) fn open_file(&mut self, ctx: &egui::Context) {
+    /// Publica en SMTC la canción actual.
+    fn publish_song(&self, cover: Option<&[u8]>) {
+        if let (Some((smtc, _)), Some(song)) = (&self.smtc, self.queue.current()) {
+            let duration = Duration::from_secs_f32(self.duration_secs());
+            smtc.update_track(&song.title, &song.artist, &song.album, cover, Some(duration));
+        }
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        let pressed = |key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.any());
+        let ctrl = |key| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key));
+
+        // Estos aplican siempre.
+        if pressed(Key::F11) {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        }
+        if self.fullscreen && pressed(Key::Escape) {
+            self.set_fullscreen(ctx, false);
+        }
+        if ctrl(Key::F) {
+            self.panel = Panel::Library;
+            self.panel_open = true;
+            self.focus_search = true;
+        }
+        if ctrl(Key::O) {
+            self.open_file();
+        }
+
+        // Mientras se escribe, los atajos de letras se desactivan.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if pressed(Key::Space) {
+            // Soltar el foco, para que no dispare también el botón enfocado.
+            if let Some(id) = ctx.memory(|mem| mem.focused()) {
+                ctx.memory_mut(|mem| mem.surrender_focus(id));
+            }
+            self.toggle_play();
+        }
+        if pressed(Key::N) {
+            self.skip_next();
+        }
+        if pressed(Key::B) {
+            self.skip_prev();
+        }
+        if pressed(Key::M) {
+            self.muted = !self.muted;
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        let mut songs = Vec::new();
+        for path in dropped {
+            if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("toml")) {
+                if let Some(entry) = presets::parse_file(&path, presets::Origin::Market) {
+                    self.apply_preset(entry);
+                }
+            } else if library::is_audio_file(&path) {
+                songs.push(self.song_for(&path));
+            }
+        }
+        if songs.is_empty() {
+        } else if self.wants_play {
+            self.notify(format!("{} en la cola.", song_count(songs.len())));
+            self.queue.add(songs);
+        } else {
+            self.play_list(songs, 0);
+        }
+    }
+
+    // ——— Biblioteca ———————————————————————————————————————————————
+
+    /// Canción de la biblioteca para ese archivo, o una mínima si no está.
+    fn song_for(&self, path: &Path) -> Song {
+        let id = path.to_string_lossy();
+        self.songs
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .unwrap_or_else(|| Song::from_path(path))
+    }
+
+    /// Junta archivos, canciones guardadas en Spotify y listas.
+    fn rebuild_library(&mut self) {
+        self.library_dirty = false;
+        let local = self.library.as_ref().map(|lib| lib.songs()).unwrap_or_default();
+        self.songs = song::merge(local.into_iter().chain(self.spotify.liked.iter().cloned()));
+        self.albums = song::albums(&self.songs);
+
+        let remote = self.spotify.playlists.iter().map(|p| Playlist {
+            name: p.name.clone(),
+            art: p.art.clone(),
+            source: PlaylistSource::Spotify(p.uri.clone()),
+        });
+        let files = std::fs::read_dir(playlists_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_playlist(path))
+            .map(|path| Playlist {
+                name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                art: None,
+                source: PlaylistSource::File(path),
+            });
+        self.playlists = remote.chain(files).collect();
+        self.playlists.sort_by_cached_key(|p| fold(&p.name));
+        if let Some(song) = self.spotify.liked.first() {
+            let liked = Playlist {
+                name: "Canciones que me gustan".into(),
+                art: song.art.clone(),
+                source: PlaylistSource::Liked,
+            };
+            self.playlists.insert(0, liked);
+        }
+        self.filter_library();
+    }
+
+    /// Canciones de la biblioteca que coinciden con la búsqueda.
+    fn filter_library(&mut self) {
+        let words: Vec<String> = fold(&self.search).split_whitespace().map(str::to_owned).collect();
+        let catalog = self.found.split_off(self.found_split.min(self.found.len()));
+        self.found = if words.is_empty() {
+            Vec::new()
+        } else {
+            self.songs.iter().filter(|s| s.matches(&words)).cloned().collect()
+        };
+        self.found_split = self.found.len();
+        self.found.extend(catalog);
+    }
+
+    /// Cambió el texto del buscador.
+    pub(crate) fn search_changed(&mut self) {
+        self.opened = None;
+        self.found.clear();
+        self.found_split = 0;
+        self.filter_library();
+        let long_enough = self.search.trim().chars().count() >= 2;
+        self.search_at = long_enough.then(|| Instant::now() + SEARCH_DELAY);
+    }
+
+    pub(crate) fn open_album(&mut self, album: &Album) {
+        self.tab = Tab::Albums;
+        self.search.clear();
+        self.opened = Some(Opened {
+            title: album.title.clone(),
+            detail: format!("{}, {}", album.artist, song_count(album.songs.len())),
+            uri: None,
+            songs: Some(album.songs.clone()),
+        });
+    }
+
+    /// Abre el álbum de una canción, si está en la biblioteca.
+    pub(crate) fn open_album_of(&mut self, song: &Song) {
+        let has_song = |a: &&Album| a.songs.iter().any(|s| s.id == song.id);
+        if let Some(album) = self.albums.iter().find(has_song).cloned() {
+            self.panel = Panel::Library;
+            self.open_album(&album);
+        } else {
+            self.notify(format!("\"{}\" no está en tus álbumes.", song.album));
+        }
+    }
+
+    pub(crate) fn open_playlist(&mut self, playlist: &Playlist) {
+        let (uri, songs) = match &playlist.source {
+            PlaylistSource::Liked => (None, Some(self.spotify.liked.clone())),
+            PlaylistSource::Spotify(uri) => {
+                self.spotify.load_playlist(uri.clone());
+                (Some(uri.clone()), None)
+            }
+            PlaylistSource::File(path) => match playlist::load(path) {
+                Ok(songs) => (None, Some(songs)),
+                Err(err) => {
+                    self.notify(format!("No se pudo abrir \"{}\": {err}", playlist.name));
+                    return;
+                }
+            },
+        };
+        self.opened = Some(Opened {
+            title: playlist.name.clone(),
+            detail: songs.as_ref().map(|s| song_count(s.len())).unwrap_or_default(),
+            uri,
+            songs,
+        });
+    }
+
+    pub(crate) fn delete_playlist(&mut self, name: &str, path: &Path) {
+        let result = std::fs::read(path).and_then(|bytes| {
+            std::fs::remove_file(path)?;
+            Ok(bytes)
+        });
+        match result {
+            Ok(bytes) => {
+                let undo = Undo::Playlist(path.to_path_buf(), bytes);
+                self.notify_undo(format!("Se borró la lista \"{name}\"."), undo);
+            }
+            Err(err) => self.notify(format!("No se pudo borrar \"{name}\": {err}")),
+        }
+        self.library_dirty = true;
+    }
+
+    /// Guarda la cola como lista con el nombre escrito en el panel.
+    pub(crate) fn save_queue(&mut self) {
+        let name: String = self
+            .list_name
+            .trim()
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c })
+            .collect();
+        if name.is_empty() {
+            return;
+        }
+        let path = playlists_dir().join(format!("{name}.m3u8"));
+        if path.exists() {
+            self.notify(format!("Ya tienes una lista llamada \"{name}\"."));
+            return;
+        }
+        let _ = std::fs::create_dir_all(playlists_dir());
+        match playlist::save(&path, self.queue.items()) {
+            Ok(()) => {
+                self.notify(format!("Se guardó la lista \"{name}\"."));
+                self.list_name.clear();
+                self.library_dirty = true;
+            }
+            Err(err) => self.notify(format!("No se pudo guardar la lista: {err}")),
+        }
+    }
+
+    pub(crate) fn import_playlist(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Importar lista")
+            .add_filter("Lista M3U", &["m3u8", "m3u"])
+            .pick_file()
+        else {
+            return;
+        };
+        // Guardarla de nuevo deja rutas absolutas: las relativas se romperían.
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let dest = playlists_dir().join(format!("{name}.m3u8"));
+        if dest.exists() {
+            self.notify(format!("Ya tienes una lista llamada \"{name}\"."));
+            return;
+        }
+        let _ = std::fs::create_dir_all(playlists_dir());
+        match playlist::load(&path).and_then(|songs| playlist::save(&dest, &songs)) {
+            Ok(()) => self.library_dirty = true,
+            Err(err) => self.notify(format!("No se pudo importar la lista: {err}")),
+        }
+    }
+
+    pub(crate) fn open_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Abrir audio")
-            .add_filter(
-                "Audio",
-                &["mp3", "flac", "ogg", "oga", "wav", "m4a", "aac"],
-            );
+            .add_filter("Audio", &library::AUDIO_EXTS);
         if let Some(dir) = self.last_dir.as_ref() {
             dialog = dialog.set_directory(dir);
         }
@@ -680,29 +893,8 @@ impl RnrApp {
             .first()
             .and_then(|p| p.parent())
             .map(|d| d.to_string_lossy().into_owned());
-        self.play_list(ctx, paths, 0);
-    }
-
-    // ——— Biblioteca ———————————————————————————————————————————————
-
-    pub(crate) fn start_scan(&mut self) {
-        if self.music_folders.is_empty() {
-            log::info!("Sin carpetas de música configuradas");
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        library::spawn_scan(
-            self.music_folders.iter().map(PathBuf::from).collect(),
-            Config::dir().join("library.db"),
-            Config::dir().join("covers"),
-            tx,
-        );
-        self.scan_rx = Some(rx);
-        self.scan_progress = Some((0, 0));
-        log::info!(
-            "Escaneo iniciado: {} carpeta(s)",
-            self.music_folders.len()
-        );
+        let songs = paths.iter().map(|p| self.song_for(p)).collect();
+        self.play_list(songs, 0);
     }
 
     pub(crate) fn add_music_folder(&mut self) {
@@ -712,12 +904,46 @@ impl RnrApp {
         else {
             return;
         };
-        let folder_str = folder.to_string_lossy().into_owned();
-        if !self.music_folders.contains(&folder_str) {
-            self.music_folders.push(folder_str);
+        let folder = folder.to_string_lossy().into_owned();
+        if !self.music_folders.contains(&folder) {
+            self.music_folders.push(folder);
             self.save_config();
         }
         self.start_scan();
+    }
+
+    /// Actualiza el índice. Sin carpetas, lo vacía.
+    pub(crate) fn start_scan(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        library::spawn_scan(
+            self.music_folders.iter().map(PathBuf::from).collect(),
+            Config::dir().join("library.db"),
+            tx,
+        );
+        self.scan_rx = Some(rx);
+        self.scan_progress = Some((0, 0));
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(rx) = &self.scan_rx else {
+            return;
+        };
+        for event in rx.try_iter().collect::<Vec<_>>() {
+            match event {
+                ScanEvent::Progress(done, total) => self.scan_progress = Some((done, total)),
+                ScanEvent::Done(added, removed) => {
+                    log::info!("Escaneo listo: +{added} actualizadas, -{removed} quitadas");
+                    self.library_dirty = true;
+                    self.scan_rx = None;
+                    self.scan_progress = None;
+                }
+                ScanEvent::Error(err) => {
+                    self.scan_rx = None;
+                    self.scan_progress = None;
+                    self.notify(format!("No se pudieron leer tus carpetas: {err}"));
+                }
+            }
+        }
     }
 
     // ——— Escenas y configuración ——————————————————————————————————
@@ -734,8 +960,23 @@ impl RnrApp {
         self.presets = presets::scan(&root);
     }
 
+    /// Recuerda la cola y la canción actual para la próxima vez.
+    fn save_session(&self) {
+        if let Err(err) = playlist::save(&session_path(), self.queue.items()) {
+            log::warn!("No se pudo guardar la sesión: {err}");
+        }
+        self.save_config();
+    }
+
     pub(crate) fn save_config(&self) {
-        let config = Config {
+        let eq = self.engine.as_ref().map(|engine| {
+            let eq = engine.eq();
+            crate::config::EqCfg {
+                enabled: eq.enabled.load(Ordering::Relaxed),
+                gains: eq.gains().to_vec(),
+            }
+        });
+        Config {
             volume: self.volume,
             theme: self.theme,
             preset: self.active_preset_id.clone(),
@@ -743,25 +984,16 @@ impl RnrApp {
             last_dir: self.last_dir.clone(),
             music_folders: self.music_folders.clone(),
             spotify_client_id: self.spotify.client_id.clone(),
-            eq: self
-                .engine
-                .as_ref()
-                .map(|engine| {
-                    let eq = engine.eq();
-                    crate::config::EqCfg {
-                        enabled: eq.enabled.load(Ordering::Relaxed),
-                        gains: eq.gains().to_vec(),
-                    }
-                })
-                .unwrap_or_default(),
+            session_index: self.queue.index().unwrap_or(0),
+            eq: eq.unwrap_or_default(),
             window: crate::config::WindowCfg {
                 width: Some(self.window_size[0]),
                 height: Some(self.window_size[1]),
                 x: self.window_pos.map(|p| p[0]),
                 y: self.window_pos.map(|p| p[1]),
             },
-        };
-        config.save();
+        }
+        .save();
     }
 }
 
@@ -780,23 +1012,28 @@ impl eframe::App for RnrApp {
 
     fn on_exit(&mut self) {
         self.spotify.shutdown();
-        self.save_config();
+        self.save_session();
     }
 }
 
-/// Portada embebida en las etiquetas del archivo.
-fn embedded_cover(path: &Path) -> Option<Vec<u8>> {
-    let tagged = lofty::read_from_path(path).ok()?;
-    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-    Some(tag.pictures().first()?.data().to_vec())
+fn session_path() -> PathBuf {
+    Config::dir().join("session.m3u8")
 }
 
-/// Textura de egui a partir de una imagen JPEG o PNG.
-pub(crate) fn texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
-    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+fn playlists_dir() -> PathBuf {
+    Config::dir().join("playlists")
+}
+
+fn is_playlist(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
+}
+
+pub(crate) fn song_count(count: usize) -> String {
+    match count {
+        1 => "1 canción".into(),
+        n => format!("{n} canciones"),
+    }
 }
 
 /// `RNR_PRESET`: clave de un motor de Veeet para arrancar directo en él.

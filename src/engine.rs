@@ -65,13 +65,6 @@ impl TapRing {
     }
 }
 
-/// Metadatos de la pista en reproducción.
-#[derive(Clone, Debug)]
-pub struct TrackInfo {
-    pub path: std::path::PathBuf,
-    pub duration: Option<Duration>,
-}
-
 /// Salida de audio + cola de pistas + tap hacia el analizador.
 pub struct Engine {
     _sink: MixerDeviceSink,
@@ -113,8 +106,8 @@ impl Engine {
         self.eq.clone()
     }
 
-    /// Detiene lo que suena y reproduce un archivo.
-    pub fn play_file(&self, path: &Path) -> anyhow::Result<TrackInfo> {
+    /// Detiene lo que suena y reproduce un archivo. Devuelve su duración.
+    pub fn play_file(&self, path: &Path) -> anyhow::Result<Option<Duration>> {
         let file = File::open(path)?;
         let reader = BufReader::new(file);
         let decoder = Decoder::try_from(reader)?;
@@ -138,10 +131,7 @@ impl Engine {
         self.player.append(source);
         self.player.play();
 
-        Ok(TrackInfo {
-            path: path.to_path_buf(),
-            duration,
-        })
+        Ok(duration)
     }
 
     /// Conecta el anillo de Spotify como fuente (44.1 kHz estéreo).

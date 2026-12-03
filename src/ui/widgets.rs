@@ -26,7 +26,7 @@ pub enum Icon {
     Wave,
     Albums,
     List,
-    Spotify,
+    Scenes,
 }
 
 pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -128,16 +128,16 @@ pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
                 line(&[(-3.5, y), (8.0, y)]);
             }
         }
-        Icon::Spotify => {
-            painter.circle_stroke(c, 8.5, stroke);
-            arc(0.0, 8.0, 11.0, -116.0, -64.0);
-            arc(0.0, 8.0, 7.8, -116.0, -64.0);
-            arc(0.0, 8.0, 4.8, -116.0, -64.0);
+        Icon::Scenes => {
+            // Pantalla con una onda.
+            let screen = Rect::from_center_size(c, vec2(18.0, 14.0));
+            painter.rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Middle);
+            line(&[(-6.0, 0.5), (-3.0, 0.5), (-1.0, -3.5), (1.5, 3.5), (3.5, 0.5), (6.0, 0.5)]);
         }
     }
 }
 
-fn describe(response: &Response, label: &str) {
+pub fn describe(response: &Response, label: &str) {
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
 }
 
@@ -167,7 +167,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, p: &Palet
 }
 
 /// Botón de play: una esfera de vidrio con el color de la escena.
-pub fn play_orb(ui: &mut Ui, playing: bool, p: &Palette) -> Response {
+pub fn play_orb(ui: &mut Ui, playing: bool, loading: bool, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::click());
     let painter = ui.painter();
     let c = rect.center();
@@ -192,7 +192,17 @@ pub fn play_orb(ui: &mut Ui, playing: bool, p: &Palette) -> Response {
         Color32::from_white_alpha(46),
     ));
     let rim = if response.has_focus() { p.ink } else { p.accent };
-    painter.circle_stroke(c, 27.0, Stroke::new(1.5, rim));
+    if loading {
+        // Arco que gira mientras carga la canción.
+        painter.circle_stroke(c, 27.0, Stroke::new(1.5, p.line));
+        let start = ui.input(|i| i.time) as f32 * 5.0;
+        let arc = (0..=14)
+            .map(|i| c + 27.0 * egui::Vec2::angled(start + i as f32 * 0.12))
+            .collect();
+        painter.add(Shape::line(arc, Stroke::new(3.0, rim)));
+    } else {
+        painter.circle_stroke(c, 27.0, Stroke::new(1.5, rim));
+    }
 
     let icon = if playing { Icon::Pause } else { Icon::Play };
     paint_icon(painter, c + vec2(0.0, 1.0), icon, Color32::from_black_alpha(120));
@@ -275,14 +285,20 @@ pub fn row_action(ui: &Ui, row: &Response, icon: Icon, label: &str, p: &Palette)
     response.on_hover_text(label).clicked()
 }
 
-/// Lista larga de filas: solo dibuja las visibles.
-pub fn rows(ui: &mut Ui, id: &str, count: usize, mut add_row: impl FnMut(&mut Ui, usize)) {
+/// Lista larga de filas de la misma altura: solo dibuja las visibles.
+pub fn scroll_rows(
+    ui: &mut Ui,
+    id: &str,
+    height: f32,
+    count: usize,
+    mut add_row: impl FnMut(&mut Ui, usize),
+) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical()
             .id_salt(id)
             .auto_shrink(false)
-            .show_rows(ui, ROW_HEIGHT, count, |ui, range| {
+            .show_rows(ui, height, count, |ui, range| {
                 for i in range {
                     add_row(ui, i);
                 }

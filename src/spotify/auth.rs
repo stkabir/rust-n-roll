@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use librespot_oauth::{OAuthClientBuilder, OAuthError};
 use rspotify::prelude::*;
-use rspotify::{scopes, AuthCodePkceSpotify, Config, Credentials, OAuth};
+use rspotify::{scopes, AuthCodePkceSpotify, ClientResult, Config, Credentials, OAuth, Token};
 
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
 pub const LIBRARY_PORT: u16 = 8989;
@@ -38,7 +38,8 @@ pub fn build_client(client_id: &str, cache_path: PathBuf) -> AuthCodePkceSpotify
     let config = Config {
         cache_path,
         token_cached: true,
-        token_refreshing: true,
+        // Se renueva en `refresh_if_expired`: rspotify pierde el refresh token.
+        token_refreshing: false,
         ..Default::default()
     };
     AuthCodePkceSpotify::with_config(credentials, oauth, config)
@@ -48,17 +49,19 @@ pub fn build_client(client_id: &str, cache_path: PathBuf) -> AuthCodePkceSpotify
 /// Bloquea hasta que el usuario autoriza (correr en hilo aparte).
 pub fn login_blocking(client: &mut AuthCodePkceSpotify) -> anyhow::Result<()> {
     let url = client.get_authorize_url(None)?;
-    client.prompt_for_token(&url)?;
+    let code = client.get_code_from_user(&url)?;
+    client.request_token(&code)?;
+    client.write_token_cache()?;
     Ok(())
 }
 
-/// Carga en el cliente el token guardado. Si expiró, rspotify lo renueva solo
-/// en la primera consulta. Devuelve si había uno utilizable.
+/// Carga en el cliente el token guardado. Devuelve si sirve o se puede renovar.
 pub fn restore_token(client: &AuthCodePkceSpotify) -> bool {
     match client.read_token_cache(true) {
         Ok(Some(token)) => {
+            let usable = !token.is_expired() || token.refresh_token.is_some();
             *client.get_token().lock().unwrap() = Some(token);
-            true
+            usable
         }
         Ok(None) => false,
         Err(err) => {
@@ -66,6 +69,26 @@ pub fn restore_token(client: &AuthCodePkceSpotify) -> bool {
             false
         }
     }
+}
+
+/// Renueva el token si ya venció. Llamar antes de cada consulta.
+pub fn refresh_if_expired(client: &AuthCodePkceSpotify) -> ClientResult<()> {
+    let old = client.get_token().lock().unwrap().clone();
+    let Some(old) = old.filter(Token::is_expired) else {
+        return Ok(());
+    };
+    if let Some(new) = client.refetch_token()? {
+        *client.get_token().lock().unwrap() = Some(keep_refresh(new, old));
+        client.write_token_cache()?;
+    }
+    Ok(())
+}
+
+/// Spotify no siempre repite el refresh token: en ese caso sigue valiendo el
+/// anterior, y sin él la sesión se perdería en una hora.
+fn keep_refresh(mut new: Token, old: Token) -> Token {
+    new.refresh_token = new.refresh_token.or(old.refresh_token);
+    new
 }
 
 /// Token para reproducir. Bloquea hasta que el usuario autoriza.
@@ -92,4 +115,21 @@ pub fn cancel_login(port: u16) {
             let _ = stream.write_all(b"GET /login?error=cancelled HTTP/1.1\r\n\r\n");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_token_survives_a_renewal() {
+        let token = |refresh: Option<&str>| Token {
+            refresh_token: refresh.map(str::to_owned),
+            ..Default::default()
+        };
+        let kept = keep_refresh(token(None), token(Some("a")));
+        assert_eq!(kept.refresh_token.as_deref(), Some("a"));
+        let rotated = keep_refresh(token(Some("b")), token(Some("a")));
+        assert_eq!(rotated.refresh_token.as_deref(), Some("b"));
+    }
 }

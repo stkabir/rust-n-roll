@@ -1,203 +1,282 @@
-//! Biblioteca local: álbumes con portada o lista de canciones.
+//! Biblioteca: un buscador y tres pestañas para toda la música, venga de
+//! archivos o de Spotify.
 
-use std::path::{Path, PathBuf};
+use eframe::egui::{self, vec2, Align, Key, Rect, Sense, Ui};
 
-use eframe::egui::{self, vec2, Align, Rect, Sense, Ui};
-
+use super::songs::{media_row, paint_cover, song_list, SongAction, SongList, HEIGHT};
 use super::theme::{body, Palette};
-use super::widgets::{empty, fmt_time, icon_button, row, row_action, rows, text_in, Icon};
-use crate::app::{texture, RnrApp};
-use crate::library::Album;
+use super::widgets::{
+    describe, empty, icon_button, row_action, scroll_rows, text_in, Icon,
+};
+use crate::app::{Panel, PlaylistSource, RnrApp, Tab};
+use crate::spotify::LibraryStatus;
 
 impl RnrApp {
-    fn refresh_library(&mut self) {
-        let Some(lib) = &self.library else {
+    pub(super) fn draw_library(&mut self, ui: &mut Ui, p: &Palette) {
+        self.draw_search(ui);
+        self.draw_session_notice(ui, p);
+        if !self.search.trim().is_empty() {
+            self.draw_found(ui, p);
+            return;
+        }
+        if self.opened.is_some() {
+            self.draw_opened(ui, p);
+            return;
+        }
+        if self.songs.is_empty() && self.playlists.is_empty() {
+            self.draw_welcome(ui, p);
+            return;
+        }
+        ui.horizontal(|ui| {
+            for (tab, label) in [
+                (Tab::Songs, "Canciones"),
+                (Tab::Albums, "Álbumes"),
+                (Tab::Playlists, "Listas"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, label);
+            }
+        });
+        ui.add_space(2.0);
+        match self.tab {
+            Tab::Songs => self.draw_songs(ui, p),
+            Tab::Albums => self.draw_albums(ui, p),
+            Tab::Playlists => self.draw_playlists(ui, p),
+        }
+    }
+
+    /// Spotify está configurado, pero su sesión venció.
+    fn draw_session_notice(&mut self, ui: &mut Ui, p: &Palette) {
+        let (text, action) = match self.spotify.library {
+            LibraryStatus::LoggedOut | LibraryStatus::Failed(_) => {
+                ("Spotify necesita que inicies sesión.", "Iniciar sesión")
+            }
+            LibraryStatus::LoginPending => ("Autoriza a Spotify en el navegador.", "Cancelar"),
+            _ => return,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(p.muted, text);
+            if ui.button(action).clicked() {
+                if self.spotify.library == LibraryStatus::LoginPending {
+                    self.spotify.cancel_login(LibraryStatus::LoggedOut);
+                } else {
+                    self.spotify.login();
+                }
+            }
+        });
+    }
+
+    fn draw_search(&mut self, ui: &mut Ui) {
+        let field = egui::TextEdit::singleline(&mut self.search)
+            .hint_text("Buscar en tu música")
+            .font(body(15.0))
+            .margin(egui::Margin::symmetric(12, 9))
+            .desired_width(f32::INFINITY);
+        let response = ui.add(field);
+        if std::mem::take(&mut self.focus_search) {
+            response.request_focus();
+        }
+        if response.changed() {
+            self.search_changed();
+        }
+        // Enter reproduce el primer resultado; Esc limpia la búsqueda.
+        if response.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) && !self.found.is_empty() {
+                self.play_list(self.found.clone(), 0);
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.search.clear();
+                self.search_changed();
+            }
+        }
+    }
+
+    fn current_id(&self) -> Option<String> {
+        self.queue.current().map(|s| s.id.clone())
+    }
+
+    fn draw_found(&mut self, ui: &mut Ui, p: &Palette) {
+        if self.found.is_empty() {
+            empty(ui, "No hay canciones con ese nombre.", p);
+            return;
+        }
+        let current = self.current_id();
+        let list = SongList {
+            id: "found",
+            songs: &self.found,
+            current_index: None,
+            current_id: current.as_deref(),
+            split: Some((self.found_split, "Fuera de tu biblioteca")),
+            queue: false,
+        };
+        if let Some(action) = song_list(ui, list, &mut self.art, p) {
+            self.on_song(action, self.found.clone());
+        }
+    }
+
+    fn draw_songs(&mut self, ui: &mut Ui, p: &Palette) {
+        if self.songs.is_empty() {
+            empty(ui, "Tus canciones guardadas aparecen aquí.", p);
+            return;
+        }
+        let current = self.current_id();
+        let list = SongList {
+            id: "songs",
+            songs: &self.songs,
+            current_index: None,
+            current_id: current.as_deref(),
+            split: None,
+            queue: false,
+        };
+        if let Some(action) = song_list(ui, list, &mut self.art, p) {
+            self.on_song(action, self.songs.clone());
+        }
+    }
+
+    fn draw_opened(&mut self, ui: &mut Ui, p: &Palette) {
+        let current = self.current_id();
+        let Some(opened) = &self.opened else {
             return;
         };
-        self.track_cache = match &self.album_filter {
-            Some((album, artist)) => lib.album_tracks(album, artist),
-            None => lib.tracks(&self.search, 5000),
-        };
-        self.album_cache = lib.albums(&self.search, 4000);
-    }
-
-    pub(super) fn draw_library(&mut self, ui: &mut Ui, p: &Palette) {
-        if std::mem::take(&mut self.library_dirty) {
-            self.refresh_library();
-        }
-        if let Some((album, artist)) = self.album_filter.clone() {
-            self.draw_album_header(ui, &album, &artist, p);
-        } else {
-            self.draw_library_header(ui, p);
-        }
-
-        let show_albums = self.lib_mode_albums && self.album_filter.is_none();
-        let count = if show_albums { self.album_cache.len() } else { self.track_cache.len() };
-        if count == 0 {
-            let text = if self.music_folders.is_empty() {
-                "Agrega una carpeta para ver tu música aquí."
-            } else if self.scan_progress.is_some() {
-                "Buscando música en tus carpetas…"
-            } else {
-                "No hay resultados."
-            };
-            empty(ui, text, p);
-        } else if show_albums {
-            self.draw_albums(ui, p);
-        } else {
-            self.draw_tracks(ui, p);
-        }
-    }
-
-    fn draw_library_header(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.heading("Biblioteca");
-        ui.horizontal_wrapped(|ui| {
-            let search = egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Buscar título, artista o álbum")
-                .desired_width(240.0);
-            if ui.add(search).changed() {
-                self.library_dirty = true;
-            }
-            ui.selectable_value(&mut self.lib_mode_albums, true, "Álbumes");
-            ui.selectable_value(&mut self.lib_mode_albums, false, "Canciones");
-            if ui.button("Agregar carpeta…").clicked() {
-                self.add_music_folder();
-            }
-            if !self.music_folders.is_empty() && ui.button("Actualizar").clicked() {
-                self.start_scan();
-            }
-            if let Some((done, total)) = self.scan_progress {
-                ui.colored_label(p.muted, format!("{done} de {total}"));
-            }
-        });
-        ui.add_space(4.0);
-    }
-
-    fn draw_album_header(&mut self, ui: &mut Ui, album: &str, artist: &str, p: &Palette) {
+        let mut back = false;
         ui.horizontal(|ui| {
-            if icon_button(ui, Icon::Back, "Volver a los álbumes", false, p).clicked() {
-                self.album_filter = None;
-                self.library_dirty = true;
-            }
-            ui.add(egui::Label::new(egui::RichText::new(album).heading()).truncate());
+            back = icon_button(ui, Icon::Back, "Volver", false, p).clicked();
+            ui.add(egui::Label::new(egui::RichText::new(&opened.title).heading()).truncate());
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(p.muted, artist);
-            if ui.button("Reproducir").clicked() {
-                let ctx = ui.ctx().clone();
-                self.play_list(&ctx, self.track_paths(), 0);
+        let songs = opened.songs.as_ref();
+        let mut action = None;
+        let mut add = false;
+        match songs {
+            None => empty(ui, "Cargando canciones…", p),
+            Some(songs) if songs.is_empty() => empty(ui, "Esta lista no tiene canciones.", p),
+            Some(songs) => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Reproducir").clicked() {
+                        action = Some(SongAction::Play(0));
+                    }
+                    add = ui.button("Agregar a la cola").clicked();
+                    ui.colored_label(p.muted, &opened.detail);
+                });
+                let list = SongList {
+                    id: "opened",
+                    songs,
+                    current_index: None,
+                    current_id: current.as_deref(),
+                    split: None,
+                    queue: false,
+                };
+                action = song_list(ui, list, &mut self.art, p).or(action);
             }
-            if ui.button("Agregar a la cola").clicked() {
-                self.queue.add(self.track_paths());
-            }
-        });
-        ui.add_space(4.0);
-    }
-
-    fn track_paths(&self) -> Vec<PathBuf> {
-        self.track_cache.iter().map(|t| PathBuf::from(&t.path)).collect()
-    }
-
-    fn draw_tracks(&mut self, ui: &mut Ui, p: &Palette) {
-        let mut play = None;
-        let mut add = None;
-        let in_album = self.album_filter.is_some();
-        let current = self.track.as_ref().map(|t| t.path.as_path());
-        rows(ui, "library-tracks", self.track_cache.len(), |ui, i| {
-            let track = &self.track_cache[i];
-            let path = Path::new(&track.path);
-            let end = fmt_time(track.duration);
-            // Dentro de un álbum importa el orden.
-            let title = match track.track.filter(|_| in_album) {
-                Some(number) => format!("{number}. {}", track.title),
-                None => track.title.clone(),
-            };
-            let mut response = row(ui, &title, &track.artist, &end, current == Some(path), p);
-            if let (Some(bitrate), Some(rate)) = (track.bitrate, track.sample_rate) {
-                let quality = format!("{bitrate} kbps, {:.1} kHz", rate as f32 / 1000.0);
-                response = response.on_hover_text_at_pointer(quality);
-            }
-            if row_action(ui, &response, Icon::Plus, "Agregar a la cola", p) {
-                add = Some(path.to_path_buf());
-            } else if response.clicked() {
-                play = Some(i);
-            }
-        });
-        if let Some(path) = add {
-            self.queue.add(vec![path]);
         }
-        if let Some(i) = play {
-            let ctx = ui.ctx().clone();
-            self.play_list(&ctx, self.track_paths(), i);
+        let songs = if action.is_some() || add { songs.cloned() } else { None };
+        if back {
+            self.opened = None;
+        }
+        if let Some(songs) = songs {
+            match action {
+                Some(action) => self.on_song(action, songs),
+                None => self.add_all(songs),
+            }
+        }
+    }
+
+    fn draw_playlists(&mut self, ui: &mut Ui, p: &Palette) {
+        if ui.button("Importar lista…").clicked() {
+            self.import_playlist();
+        }
+        let mut open = None;
+        let mut delete = None;
+        let (playlists, art) = (&self.playlists, &mut self.art);
+        scroll_rows(ui, "playlists", HEIGHT, playlists.len(), |ui, i| {
+            let playlist = &playlists[i];
+            let key = playlist.art.as_deref();
+            let response =
+                media_row(ui, key, &playlist.name, "", "", false, Sense::click(), art, p);
+            let path = match &playlist.source {
+                PlaylistSource::File(path) => Some(path),
+                _ => None,
+            };
+            if let Some(path) = path
+                && row_action(ui, &response, Icon::Close, "Borrar lista", p)
+            {
+                delete = Some((playlist.name.clone(), path.clone()));
+            } else if response.clicked() {
+                open = Some(playlist.clone());
+            }
+        });
+        if let Some((name, path)) = delete {
+            self.delete_playlist(&name, &path);
+        }
+        if let Some(playlist) = open {
+            self.open_playlist(&playlist);
         }
     }
 
     fn draw_albums(&mut self, ui: &mut Ui, p: &Palette) {
-        const GAP: f32 = 16.0;
-        const CAPTION: f32 = 46.0;
+        const GAP: f32 = 14.0;
+        const CAPTION: f32 = 44.0;
+        if self.albums.is_empty() {
+            empty(ui, "Los álbumes de tus canciones aparecen aquí.", p);
+            return;
+        }
         let width = ui.available_width() - 12.0;
-        let columns = ((width + GAP) / (150.0 + GAP)).floor().max(1.0);
+        let columns = ((width + GAP) / (116.0 + GAP)).floor().max(2.0);
         let cell = (width - GAP * (columns - 1.0)) / columns;
-        let albums = std::mem::take(&mut self.album_cache);
+        let columns = columns as usize;
         let mut clicked = None;
+        let (albums, art) = (&self.albums, &mut self.art);
 
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            let lines = albums.len().div_ceil(columns as usize);
-            egui::ScrollArea::vertical()
-                .id_salt("library-albums")
-                .auto_shrink(false)
-                .show_rows(ui, cell + CAPTION, lines, |ui, range| {
-                    for line in albums.chunks(columns as usize).skip(range.start).take(range.len()) {
-                        ui.horizontal(|ui| {
-                            for album in line {
-                                if self.draw_album(ui, album, cell, CAPTION, p) {
-                                    clicked = Some((album.album.clone(), album.artist.clone()));
-                                }
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        egui::ScrollArea::vertical().id_salt("albums").auto_shrink(false).show_rows(
+            ui,
+            cell + CAPTION,
+            albums.len().div_ceil(columns),
+            |ui, lines| {
+                for line in lines {
+                    ui.horizontal(|ui| {
+                        for album in albums.iter().skip(line * columns).take(columns) {
+                            let size = vec2(cell, cell + CAPTION);
+                            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                            let cover = Rect::from_min_size(rect.min, vec2(cell, cell));
+                            let key = album.songs.iter().find_map(|s| s.art.as_deref());
+                            paint_cover(ui, cover, key, art, p);
+                            if response.hovered() || response.has_focus() {
+                                let stroke = egui::Stroke::new(2.0, p.accent);
+                                let inside = egui::StrokeKind::Inside;
+                                ui.painter().rect_stroke(cover, 4.0, stroke, inside);
                             }
-                        });
-                    }
-                });
-        });
-        self.album_cache = albums;
-        if clicked.is_some() {
-            self.album_filter = clicked;
-            self.library_dirty = true;
+                            let title = cover.left_bottom() + vec2(0.0, 4.0);
+                            let title = Rect::from_min_size(title, vec2(cell, 20.0));
+                            text_in(ui, title, &album.title, body(14.0), p.ink, Align::Min);
+                            let artist = title.translate(vec2(0.0, 18.0));
+                            text_in(ui, artist, &album.artist, body(12.5), p.muted, Align::Min);
+                            describe(&response, &album.title);
+                            if response.clicked() {
+                                clicked = Some(album.clone());
+                            }
+                        }
+                    });
+                }
+            },
+        );
+        if let Some(album) = clicked {
+            self.open_album(&album);
         }
     }
 
-    fn draw_album(&mut self, ui: &mut Ui, album: &Album, size: f32, caption: f32, p: &Palette) -> bool {
-        let (rect, response) = ui.allocate_exact_size(vec2(size, size + caption), Sense::click());
-        let cover = Rect::from_min_size(rect.min, vec2(size, size));
-        ui.painter().rect_filled(cover, 4.0, p.raised);
-        match self.album_cover(ui.ctx(), album) {
-            Some(texture) => egui::Image::new(&texture).corner_radius(4).paint_at(ui, cover),
-            None => text_in(ui, cover.shrink(8.0), "Sin portada", body(13.0), p.muted, Align::Center),
+    fn draw_welcome(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(24.0);
+        if self.scan_progress.is_some() {
+            empty(ui, "Buscando música en tus carpetas…", p);
+            return;
         }
-        if response.hovered() || response.has_focus() {
-            let stroke = egui::Stroke::new(2.0, p.accent);
-            ui.painter().rect_stroke(cover, 4.0, stroke, egui::StrokeKind::Inside);
-        }
-        let title = Rect::from_min_size(cover.left_bottom() + vec2(0.0, 5.0), vec2(size, 20.0));
-        text_in(ui, title, &album.album, body(14.0), p.ink, Align::Min);
-        let artist = title.translate(vec2(0.0, 19.0));
-        text_in(ui, artist, &album.artist, body(13.0), p.muted, Align::Min);
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, &album.album)
+        ui.heading("Trae tu música");
+        ui.label("Agrega una carpeta, conecta Spotify o usa ambos. Todo se junta aquí.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Agregar carpeta…").clicked() {
+                self.add_music_folder();
+            }
+            if ui.button("Conectar Spotify").clicked() {
+                self.panel = Panel::Sources;
+            }
         });
-        let summary = format!("{} canciones, {}", album.tracks, fmt_time(album.duration));
-        response.on_hover_text_at_pointer(summary).clicked()
-    }
-
-    /// Portada del álbum, cargada la primera vez que se ve.
-    fn album_cover(&mut self, ctx: &egui::Context, album: &Album) -> Option<egui::TextureHandle> {
-        let key = format!("{}|{}", album.album, album.artist);
-        self.cover_cache
-            .entry(key)
-            .or_insert_with_key(|key| {
-                let bytes = std::fs::read(album.cover.as_ref()?).ok()?;
-                texture(ctx, key, &bytes)
-            })
-            .clone()
     }
 }

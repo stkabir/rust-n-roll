@@ -11,9 +11,10 @@ use std::sync::mpsc::Sender;
 use std::time::UNIX_EPOCH;
 
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::picture::MimeType;
 use lofty::tag::Accessor;
 use rusqlite::Connection;
+
+use crate::song::{Song, UNKNOWN};
 
 /// Extensiones de audio que indexa la biblioteca (los decodificadores que
 /// trae rodio por defecto: symphonia MP3/FLAC/MP4/Vorbis/WAV).
@@ -24,27 +25,6 @@ pub fn is_audio_file(path: &Path) -> bool {
         && path
             .extension()
             .is_some_and(|e| AUDIO_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
-}
-
-#[derive(Clone, Debug)]
-pub struct Track {
-    pub path: String,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub track: Option<u32>,
-    pub duration: f32,
-    pub sample_rate: Option<u32>,
-    pub bitrate: Option<u32>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Album {
-    pub album: String,
-    pub artist: String,
-    pub cover: Option<String>,
-    pub tracks: u32,
-    pub duration: f32,
 }
 
 /// Eventos del hilo de escaneo hacia la UI.
@@ -80,12 +60,6 @@ impl Library {
                 bitrate INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album, artist);
-            CREATE TABLE IF NOT EXISTS album_covers (
-                album TEXT NOT NULL,
-                artist TEXT NOT NULL,
-                cover TEXT,
-                PRIMARY KEY (album, artist)
-            );
             ",
         )?;
         Ok(Self { conn })
@@ -148,129 +122,37 @@ impl Library {
         removed
     }
 
-    pub fn set_cover(&self, album: &str, artist: &str, cover: &str) {
-        let _ = self.conn.execute(
-            "INSERT INTO album_covers(album, artist, cover) VALUES(?1,?2,?3)
-             ON CONFLICT(album, artist) DO UPDATE SET cover=?3",
-            rusqlite::params![album, artist, cover],
-        );
-    }
-
-    /// Pistas filtradas por texto (título, artista o álbum).
-    pub fn tracks(&self, filter: &str, limit: usize) -> Vec<Track> {
-        let like = format!("%{}%", filter.replace('%', ""));
+    /// Todas las canciones indexadas.
+    pub fn songs(&self) -> Vec<Song> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT path, title, artist, album, track, duration, sample_rate, bitrate
-             FROM tracks
-             WHERE title LIKE ?1 OR artist LIKE ?1 OR album LIKE ?1
-             ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE,
-                      COALESCE(track, 9999), title COLLATE NOCASE
-             LIMIT ?2",
+             FROM tracks",
         ) else {
             return Vec::new();
         };
-        let Ok(rows) = stmt.query_map(rusqlite::params![like, limit as i64], |r| {
-            Ok(Track {
-                path: r.get(0)?,
+        let Ok(rows) = stmt.query_map([], |r| {
+            let path: String = r.get(0)?;
+            let artist: String = r.get(2)?;
+            let quality = r
+                .get::<_, Option<u32>>(7)?
+                .zip(r.get::<_, Option<u32>>(6)?)
+                .map(|(kbps, rate)| format!("{kbps} kbps, {:.1} kHz", rate as f32 / 1000.0));
+            Ok(Song {
+                art: Some(path.clone()),
+                id: path,
                 title: r.get(1)?,
-                artist: r.get(2)?,
+                album_artist: artist.clone(),
+                artist,
                 album: r.get(3)?,
                 track: r.get(4)?,
                 duration: r.get(5)?,
-                sample_rate: r.get(6)?,
-                bitrate: r.get(7)?,
+                quality,
             })
         }) else {
             return Vec::new();
         };
         rows.flatten().collect()
     }
-
-    pub fn album_tracks(&self, album: &str, artist: &str) -> Vec<Track> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT path, title, artist, album, track, duration, sample_rate, bitrate
-             FROM tracks WHERE album = ?1 AND artist = ?2
-             ORDER BY COALESCE(track, 9999), title COLLATE NOCASE",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(rusqlite::params![album, artist], |r| {
-            Ok(Track {
-                path: r.get(0)?,
-                title: r.get(1)?,
-                artist: r.get(2)?,
-                album: r.get(3)?,
-                track: r.get(4)?,
-                duration: r.get(5)?,
-                sample_rate: r.get(6)?,
-                bitrate: r.get(7)?,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
-    }
-
-    /// Entrada por ruta exacta, para los metadatos de la pista actual.
-    pub fn track_by_path(&self, path: &str) -> Option<Track> {
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT path, title, artist, album, track, duration, sample_rate, bitrate
-             FROM tracks WHERE path = ?1",
-        ) else {
-            return None;
-        };
-        stmt.query_row(rusqlite::params![path], |r| {
-            Ok(Track {
-                path: r.get(0)?,
-                title: r.get(1)?,
-                artist: r.get(2)?,
-                album: r.get(3)?,
-                track: r.get(4)?,
-                duration: r.get(5)?,
-                sample_rate: r.get(6)?,
-                bitrate: r.get(7)?,
-            })
-        })
-        .ok()
-    }
-
-    /// Álbumes agrupados, con su portada si la tienen.
-    pub fn albums(&self, filter: &str, limit: usize) -> Vec<Album> {
-        let like = format!("%{}%", filter.replace('%', ""));
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT t.album, t.artist, MAX(c.cover), COUNT(*), SUM(t.duration)
-             FROM tracks t
-             LEFT JOIN album_covers c ON c.album = t.album AND c.artist = t.artist
-             WHERE t.album LIKE ?1 OR t.artist LIKE ?1
-             GROUP BY t.album, t.artist
-             ORDER BY t.artist COLLATE NOCASE, t.album COLLATE NOCASE
-             LIMIT ?2",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(rusqlite::params![like, limit as i64], |r| {
-            Ok(Album {
-                album: r.get(0)?,
-                artist: r.get(1)?,
-                cover: r.get(2)?,
-                tracks: r.get::<_, i64>(3)? as u32,
-                duration: r.get::<_, f64>(4).unwrap_or(0.0) as f32,
-            })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
-    }
-}
-
-/// Hash FNV-1a 64-bit: nombre de archivo de portada por (álbum, artista).
-fn album_hash(album: &str, artist: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in format!("{album}|{artist}").as_bytes() {
-        hash ^= *byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
 }
 
 struct ScannedTrack {
@@ -284,7 +166,6 @@ struct ScannedTrack {
     duration: f32,
     sample_rate: Option<u32>,
     bitrate: Option<u32>,
-    cover: Option<(Vec<u8>, &'static str)>,
 }
 
 fn read_tags(path: &Path) -> anyhow::Result<ScannedTrack> {
@@ -306,13 +187,12 @@ fn read_tags(path: &Path) -> anyhow::Result<ScannedTrack> {
         mtime,
         size,
         title: stem,
-        artist: "Desconocido".to_string(),
-        album: "Desconocido".to_string(),
+        artist: UNKNOWN.to_string(),
+        album: UNKNOWN.to_string(),
         track: None,
         duration: 0.0,
         sample_rate: None,
         bitrate: None,
-        cover: None,
     };
 
     let Ok(tagged) = lofty::read_from_path(path) else {
@@ -330,13 +210,6 @@ fn read_tags(path: &Path) -> anyhow::Result<ScannedTrack> {
             row.album = a.trim().to_string();
         }
         row.track = tag.track();
-        if let Some(pic) = tag.pictures().first() {
-            let ext = match pic.mime_type() {
-                Some(MimeType::Png) => "png",
-                _ => "jpg",
-            };
-            row.cover = Some((pic.data().to_vec(), ext));
-        }
     }
 
     let props = tagged.properties();
@@ -372,13 +245,12 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>, depth: u32) {
 pub fn spawn_scan(
     folders: Vec<PathBuf>,
     db_path: PathBuf,
-    covers_dir: PathBuf,
     tx: Sender<ScanEvent>,
 ) {
     let _ = std::thread::Builder::new()
         .name("rnr-scan".into())
         .spawn(move || {
-            let result = run_scan(&folders, &db_path, &covers_dir, &tx);
+            let result = run_scan(&folders, &db_path, &tx);
             match result {
                 Ok((added, removed)) => {
                     let _ = tx.send(ScanEvent::Done(added, removed));
@@ -393,11 +265,9 @@ pub fn spawn_scan(
 fn run_scan(
     folders: &[PathBuf],
     db_path: &Path,
-    covers_dir: &Path,
     tx: &Sender<ScanEvent>,
 ) -> anyhow::Result<(usize, usize)> {
     let lib = Library::open(db_path)?;
-    let _ = fs::create_dir_all(covers_dir);
 
     let mut files = Vec::new();
     for folder in folders {
@@ -431,21 +301,6 @@ fn run_scan(
 
         match read_tags(path) {
             Ok(row) => {
-                if let Some((data, ext)) = row.cover {
-                    let file_name = format!(
-                        "{}.{ext}",
-                        album_hash(&row.album, &row.artist)
-                    );
-                    let cover_path = covers_dir.join(&file_name);
-                    if !cover_path.is_file() {
-                        let _ = fs::write(&cover_path, &data);
-                    }
-                    lib.set_cover(
-                        &row.album,
-                        &row.artist,
-                        &cover_path.to_string_lossy(),
-                    );
-                }
                 lib.upsert(
                     &row.path,
                     row.mtime,
