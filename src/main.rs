@@ -16,7 +16,13 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     // La awareness de DPI la maneja eframe/winit por nosotros.
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // rspotify escribe tokens y códigos de acceso en el log: callarlo siempre,
+    // aunque RUST_LOG pida más detalle.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .filter_module("rspotify", log::LevelFilter::Warn)
+        .filter_module("rspotify_http", log::LevelFilter::Warn)
+        .filter_module("ureq", log::LevelFilter::Info)
+        .init();
     // Que ningún panic muera en silencio: todo al log.
     std::panic::set_hook(Box::new(|info| {
         log::error!("PANIC: {info}");

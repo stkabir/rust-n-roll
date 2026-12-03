@@ -1,17 +1,17 @@
-//! Dispositivo Spotify Connect: sesión de librespot + Player con un sink
-//! propio que alimenta el anillo compartido con el pipeline de audio de la
-//! app (resample 44.1→48, EQ y tap hacia el analizador).
+//! Reproducción de Spotify: sesión de librespot + Player con un sink propio
+//! que alimenta el anillo compartido con el pipeline de audio de la app
+//! (resample 44.1→48, EQ y tap hacia el analizador).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread::JoinHandle;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use librespot_core::authentication::Credentials;
 use librespot_core::cache::Cache;
 use librespot_core::config::SessionConfig;
+use librespot_core::error::ErrorKind;
 use librespot_core::session::Session;
 use librespot_core::spotify_uri::SpotifyUri;
 use librespot_playback::audio_backend::{Sink, SinkResult};
@@ -20,22 +20,20 @@ use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::NoOpVolume;
 use librespot_playback::player::{Player, PlayerEvent};
+use tokio::sync::mpsc as async_mpsc;
+
+use super::auth;
 
 /// Spotify entrega 44.1 kHz estéreo.
 pub const SPOTIFY_RATE: u32 = 44_100;
 pub const SPOTIFY_CHANNELS: u16 = 2;
 
-/// Client ID nativo de Spotify ("keymaster"): el mismo que usa librespot por
-/// defecto. Los tokens OAuth de apps de terceros NO sirven para la
-/// autenticación nativa del AP — por eso el emparejamiento es zeroconf.
-const SPOTIFY_KEYMASTER_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+/// ~300 ms de audio: absorbe tirones sin retrasar los cambios de pista.
+const RING_CAP: usize = SPOTIFY_RATE as usize * SPOTIFY_CHANNELS as usize * 3 / 10;
 
-#[derive(Clone, Debug)]
-pub enum DeviceCommand {
-    /// URI `spotify:track:…`
-    Load(String),
-    Pause,
-    Play,
+enum DeviceCommand {
+    /// URI `spotify:track:…`; `flush` descarta lo que quede de la anterior.
+    Load { uri: String, flush: bool },
     Seek(u32),
     Stop,
     Shutdown,
@@ -43,67 +41,87 @@ pub enum DeviceCommand {
 
 #[derive(Clone, Debug)]
 pub enum DeviceEvent {
+    /// El navegador está abierto esperando que el usuario autorice.
+    WaitingLogin,
     Connected(String),
+    /// La conexión terminó; hay que crear otro `Device`.
     Error(String),
-    /// Modo emparejamiento: el usuario debe elegir el dispositivo en Spotify.
-    Pairing,
-    Playing(String, u32),
-    Paused(String, u32),
+    Position(u32),
     EndOfTrack(String),
-    Stopped,
+    Unavailable(String),
+}
+
+struct RingState {
+    buf: VecDeque<f32>,
+    closed: bool,
+    /// Cambia con cada `reset`, para soltar a un escritor con audio viejo.
+    generation: u64,
 }
 
 /// Anillo entre el hilo del player de librespot y el hilo de audio de rodio.
+/// Cuando está lleno frena al decodificador: así librespot avanza a la
+/// velocidad a la que suena la música, y pausar rodio pausa todo.
 pub struct SpotifyRing {
-    buf: Mutex<VecDeque<f32>>,
+    state: Mutex<RingState>,
+    space: Condvar,
     cap: usize,
-    closed: AtomicBool,
 }
 
 impl SpotifyRing {
-    pub fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
-            buf: Mutex::new(VecDeque::with_capacity(cap.min(8192))),
+            state: Mutex::new(RingState {
+                buf: VecDeque::with_capacity(cap),
+                closed: false,
+                generation: 0,
+            }),
+            space: Condvar::new(),
             cap,
-            closed: AtomicBool::new(false),
         }
     }
 
-    fn write(&self, samples: &[f32]) {
-        let mut buf = self.buf.lock().unwrap();
-        for s in samples {
-            while buf.len() >= self.cap {
-                buf.pop_front();
+    /// Escribe todo, esperando espacio. Si el anillo se cierra o se vacía
+    /// con `reset` mientras espera, descarta el resto.
+    fn write(&self, mut samples: &[f32]) {
+        let mut state = self.state.lock().unwrap();
+        let generation = state.generation;
+        while !samples.is_empty() {
+            if state.closed || state.generation != generation {
+                return;
             }
-            buf.push_back(*s);
+            let n = samples.len().min(self.cap - state.buf.len());
+            if n == 0 {
+                state = self.space.wait(state).unwrap();
+                continue;
+            }
+            state.buf.extend(&samples[..n]);
+            samples = &samples[n..];
         }
     }
 
     /// Saca hasta `max` muestras (entrelazadas, 2 canales).
     pub fn drain(&self, out: &mut Vec<f32>, max: usize) {
-        let mut buf = self.buf.lock().unwrap();
-        let n = buf.len().min(max);
-        out.extend(buf.drain(..n));
+        let mut state = self.state.lock().unwrap();
+        let n = state.buf.len().min(max);
+        out.extend(state.buf.drain(..n));
+        self.space.notify_all();
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.buf.lock().unwrap().is_empty()
+    /// Vacía el anillo y vuelve a aceptar audio.
+    fn reset(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.buf.clear();
+        state.closed = false;
+        state.generation += 1;
+        self.space.notify_all();
     }
 
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-    }
-
-    pub fn reopen(&self) {
-        self.closed.store(false, Ordering::Relaxed);
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
-    }
-
-    pub fn clear(&self) {
-        self.buf.lock().unwrap().clear();
+    /// Vacía el anillo y descarta todo lo que llegue hasta el próximo `reset`.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.buf.clear();
+        state.closed = true;
+        self.space.notify_all();
     }
 }
 
@@ -114,296 +132,272 @@ struct RnrSink {
 
 impl Sink for RnrSink {
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        match packet {
-            AudioPacket::Samples(samples) => {
-                let samples_f32 = converter.f64_to_f32(&samples);
-                self.ring.write(&samples_f32);
-            }
-            AudioPacket::Raw(_) => {}
+        if let AudioPacket::Samples(samples) = packet {
+            self.ring.write(&converter.f64_to_f32(&samples));
         }
         Ok(())
     }
 }
 
-/// Manejo del dispositivo: el Player de librespot corre en su hilo con un
-/// runtime de tokio; los comandos son sincrónicos y los eventos llegan por
-/// canal a la UI.
+/// Control del reproductor. La sesión y el player viven en su propio hilo;
+/// los comandos enviados antes de conectar esperan en el canal.
 pub struct Device {
-    player: Arc<Player>,
     pub ring: Arc<SpotifyRing>,
-    cmd_tx: mpsc::Sender<DeviceCommand>,
-    _thread: JoinHandle<()>,
-}
-
-/// Marca de depuración directa a archivo (bypass del logger).
-fn dev_mark(s: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(std::env::temp_dir().join("rnr-device.log"))
-    {
-        use std::io::Write;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let _ = writeln!(f, "{nanos} {s}");
-    }
+    cmd_tx: async_mpsc::UnboundedSender<DeviceCommand>,
 }
 
 impl Device {
-    /// Client ID nativo de Spotify ("keymaster"): el mismo que usa librespot
-    /// por defecto. Los tokens OAuth de apps de terceros NO sirven para la
-    /// autenticación nativa del AP — por eso el emparejamiento es zeroconf.
-    const SPOTIFY_KEYMASTER_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
-
-    /// Levanta el dispositivo: con credenciales emparejadas (cache) conecta
-    /// directo; si no, entra en modo emparejamiento (zeroconf) hasta que el
-    /// usuario elija "Rust'n'Roll" en su app de Spotify.
+    /// Conecta en segundo plano. Sin credenciales guardadas abre el navegador,
+    /// salvo que `allow_login` sea falso.
     pub fn start(
-        cache_dir: PathBuf,
-        ring_cap: usize,
-    ) -> anyhow::Result<(Arc<Device>, mpsc::Receiver<DeviceEvent>)> {
+        config_dir: &Path,
+        allow_login: bool,
+    ) -> anyhow::Result<(Device, mpsc::Receiver<DeviceEvent>)> {
         let (event_tx, event_rx) = mpsc::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (player_tx, player_rx) = mpsc::channel::<Arc<Player>>();
-        let ring = Arc::new(SpotifyRing::new(ring_cap));
-        let sink_ring = ring.clone();
+        let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
+        let ring = Arc::new(SpotifyRing::new(RING_CAP));
+        let thread_ring = ring.clone();
+        let credentials_dir = credentials_dir(config_dir);
 
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("rnr-spotify".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread()
+                let result = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
-                {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let _ = event_tx.send(DeviceEvent::Error(format!("runtime: {err}")));
-                        return;
-                    }
-                };
-                rt.block_on(async move {
-                    let device_id = uuid::Uuid::new_v4().as_hyphenated().to_string();
-                    let mut session_config = SessionConfig::default();
-                    session_config.client_id =
-                        SPOTIFY_KEYMASTER_CLIENT_ID.to_owned();
-                    let cache = Cache::new(
-                        Some(cache_dir.join("spotify-credentials.json")),
-                        None,
-                        None,
-                        None,
-                    )
-                    .ok();
-
-                    let session = Session::new(session_config, cache.clone());
-
-                    // Credenciales emparejadas previamente → conexión directa.
-                    let mut paired = false;
-                    if let Some(cache) = &cache
-                        && let Some(creds) = cache.credentials()
-                    {
-                        log::info!(
-                            "Spotify: credenciales emparejadas para {}",
-                            creds.username.as_deref().unwrap_or("?")
-                        );
-                        dev_mark("conectando con credenciales de cache");
-                        paired = true;
-                        let connect_result = session.connect(creds, true).await;
-                        if let Err(err) = connect_result {
-                            dev_mark(&format!("paso cache-err: {err}"));
-                            log::error!("librespot connect falló: {err}");
-                            paired = false;
-                        }
-                    }
-
-                    // Sin credenciales: emparejamiento por zeroconf.
-                    if !paired {
-                        use futures_util::StreamExt;
-
-                        dev_mark("emparejamiento zeroconf");
-                        let _ = event_tx.send(DeviceEvent::Pairing);
-                        let mut discovery = match librespot_discovery::Discovery::builder(
-                            device_id.clone(),
-                            SPOTIFY_KEYMASTER_CLIENT_ID.to_owned(),
-                        )
-                        .name("Rust'n'Roll")
-                        .device_type(librespot_discovery::DeviceType::Computer)
-                        .launch()
-                        {
-                            Ok(discovery) => discovery,
-                            Err(err) => {
-                                dev_mark(&format!("discovery-err: {err}"));
-                                let _ = event_tx.send(DeviceEvent::Error(format!(
-                                    "No se pudo iniciar el emparejamiento: {err}"
-                                )));
-                                return;
-                            }
-                        };
-
-                        let next = tokio::time::timeout(
-                            Duration::from_secs(180),
-                            discovery.next(),
-                        )
-                        .await;
-                        let creds = match next {
-                            Ok(Some(creds)) => creds,
-                            Ok(None) => {
-                                let _ = event_tx.send(DeviceEvent::Error(
-                                    "emparejamiento cancelado".into(),
-                                ));
-                                return;
-                            }
-                            Err(_) => {
-                                let _ = event_tx.send(DeviceEvent::Error(
-                                    "nadie emparejó el dispositivo en 3 minutos".into(),
-                                ));
-                                return;
-                            }
-                        };
-                        log::info!(
-                            "Spotify: emparejado con {}",
-                            creds.username.as_deref().unwrap_or("?")
-                        );
-                        if let Err(err) = session.connect(creds, true).await {
-                            dev_mark(&format!("paso pair-connect-err: {err}"));
-                            log::error!("librespot connect falló: {err}");
-                            let _ = event_tx.send(DeviceEvent::Error(format!(
-                                "No se pudo conectar: {err}"
-                            )));
-                            return;
-                        }
-                    }
-
-                    dev_mark("paso conectado");
-
-                    let mut player_config = PlayerConfig::default();
-                    player_config.normalisation = false;
-                    player_config.position_update_interval =
-                        Some(Duration::from_millis(500));
-
-                    let task_ring = sink_ring.clone();
-                    let sink_for_closure = task_ring.clone();
-                    let player = Player::new(
-                        player_config,
-                        session.clone(),
-                        Box::new(NoOpVolume),
-                        move || Box::new(RnrSink { ring: sink_for_closure.clone() }),
-                    );
-                    let device_player = player.clone();
-                    let _ = player_tx.send(device_player);
-                    log::info!("dispositivo: Player creado");
-                    let mut event_rx = player.get_player_event_channel();
-                    let session_for_shutdown = session.clone();
-                    let ev_tx = event_tx.clone();
-
-                    // Bucle de comandos y eventos, en el futuro principal del
-                    // runtime: vive mientras el Device (cmd_tx) exista.
-                    log::info!("dispositivo: bucle de eventos iniciado");
-                    loop {
-                        // Comandos de la UI (canal estándar, no bloqueando).
-                        loop {
-                            match cmd_rx.try_recv() {
-                                Ok(DeviceCommand::Load(uri)) => {
-                                    task_ring.clear();
-                                    task_ring.reopen();
-                                    match SpotifyUri::from_uri(&uri) {
-                                        Ok(track_uri) => player.load(track_uri, true, 0),
-                                        Err(err) => {
-                                            log::warn!("URI inválida {uri}: {err}");
-                                        }
-                                    }
-                                }
-                                Ok(DeviceCommand::Pause) => player.pause(),
-                                Ok(DeviceCommand::Play) => player.play(),
-                                Ok(DeviceCommand::Seek(ms)) => player.seek(ms),
-                                Ok(DeviceCommand::Stop) => {
-                                    player.stop();
-                                    task_ring.close();
-                                }
-                                Ok(DeviceCommand::Shutdown) => {
-                                    player.stop();
-                                    session_for_shutdown.shutdown();
-                                    task_ring.close();
-                                    return;
-                                }
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => {
-                                    player.stop();
-                                    session_for_shutdown.shutdown();
-                                    return;
-                                }
-                            }
-                        }
-
-                        // Eventos del player (canal de tokio, no bloqueando).
-                        loop {
-                            match event_rx.try_recv() {
-                                Ok(PlayerEvent::Playing { track_id, position_ms, .. }) => {
-                                    if let Ok(uri) = track_id.to_uri() {
-                                        let _ =
-                                            ev_tx.send(DeviceEvent::Playing(uri, position_ms));
-                                    }
-                                }
-                                Ok(PlayerEvent::Paused { track_id, position_ms, .. }) => {
-                                    if let Ok(uri) = track_id.to_uri() {
-                                        let _ =
-                                            ev_tx.send(DeviceEvent::Paused(uri, position_ms));
-                                    }
-                                }
-                                Ok(PlayerEvent::EndOfTrack { track_id, .. }) => {
-                                    if let Ok(uri) = track_id.to_uri() {
-                                        task_ring.close();
-                                        let _ = ev_tx.send(DeviceEvent::EndOfTrack(uri));
-                                    }
-                                }
-                                Ok(PlayerEvent::Stopped { .. }) => {
-                                    task_ring.close();
-                                    let _ = ev_tx.send(DeviceEvent::Stopped);
-                                }
-                                Ok(_) => {}
-                                Err(_) => break,
-                            }
-                        }
-
-                        tokio::time::sleep(Duration::from_millis(16)).await;
-                    }
-                });
+                    .context("no se pudo iniciar el runtime")
+                    .and_then(|rt| {
+                        rt.block_on(run(
+                            credentials_dir,
+                            allow_login,
+                            thread_ring,
+                            cmd_rx,
+                            &event_tx,
+                        ))
+                    });
+                if let Err(err) = result {
+                    let _ = event_tx.send(DeviceEvent::Error(format!("{err:#}")));
+                }
             })?;
 
-        let device = Arc::new(Device {
-            player: player_rx
-                .recv()
-                .map_err(|_| anyhow::anyhow!("el hilo de Spotify murió"))?,
-            ring,
-            cmd_tx,
-            _thread: thread,
-        });
-        Ok((device, event_rx))
+        Ok((Device { ring, cmd_tx }, event_rx))
     }
 
-    pub fn load(&self, uri: &str) {
-        let _ = self.cmd_tx.send(DeviceCommand::Load(uri.to_owned()));
+    /// ¿Hay credenciales guardadas para conectar sin navegador?
+    pub fn has_credentials(config_dir: &Path) -> bool {
+        credentials_dir(config_dir).join("credentials.json").is_file()
     }
 
-    pub fn pause(&self) {
-        let _ = self.cmd_tx.send(DeviceCommand::Pause);
-    }
-
-    pub fn play(&self) {
-        let _ = self.cmd_tx.send(DeviceCommand::Play);
+    pub fn load(&self, uri: &str, flush: bool) {
+        self.send(DeviceCommand::Load { uri: uri.to_owned(), flush });
     }
 
     pub fn seek(&self, position_ms: u32) {
-        self.ring.clear();
-        let _ = self.cmd_tx.send(DeviceCommand::Seek(position_ms));
+        self.send(DeviceCommand::Seek(position_ms));
     }
 
     pub fn stop(&self) {
-        let _ = self.cmd_tx.send(DeviceCommand::Stop);
+        // Cerrar ya mismo: suelta al player si está esperando espacio.
+        self.ring.close();
+        self.send(DeviceCommand::Stop);
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(DeviceCommand::Shutdown);
+        self.ring.close();
+        self.send(DeviceCommand::Shutdown);
+    }
+
+    fn send(&self, command: DeviceCommand) {
+        let _ = self.cmd_tx.send(command);
+    }
+}
+
+fn credentials_dir(config_dir: &Path) -> PathBuf {
+    // Es una carpeta pese al nombre: librespot guarda credentials.json dentro.
+    config_dir.join("spotify-credentials.json")
+}
+
+async fn run(
+    credentials_dir: PathBuf,
+    allow_login: bool,
+    ring: Arc<SpotifyRing>,
+    mut commands: async_mpsc::UnboundedReceiver<DeviceCommand>,
+    events: &mpsc::Sender<DeviceEvent>,
+) -> anyhow::Result<()> {
+    let session = connect(credentials_dir, allow_login, events).await?;
+    let _ = events.send(DeviceEvent::Connected(session.username()));
+
+    let player_config = PlayerConfig {
+        position_update_interval: Some(Duration::from_millis(500)),
+        ..Default::default()
+    };
+    let sink_ring = ring.clone();
+    let player = Player::new(
+        player_config,
+        session.clone(),
+        Box::new(NoOpVolume),
+        move || Box::new(RnrSink { ring: sink_ring }),
+    );
+    let mut player_events = player.get_player_event_channel();
+    let mut health = tokio::time::interval(Duration::from_secs(3));
+
+    let result = loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                // Primero la orden y luego el anillo: al soltarse, el player
+                // atiende la orden antes de decodificar más audio viejo.
+                Some(DeviceCommand::Load { uri, flush }) => match SpotifyUri::from_uri(&uri) {
+                    Ok(track) => {
+                        player.load(track, true, 0);
+                        if flush {
+                            ring.reset();
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("URI inválida {uri}: {err}");
+                        let _ = events.send(DeviceEvent::Unavailable(uri));
+                    }
+                },
+                Some(DeviceCommand::Seek(ms)) => {
+                    player.seek(ms);
+                    ring.reset();
+                }
+                Some(DeviceCommand::Stop) => {
+                    player.stop();
+                    ring.close();
+                }
+                Some(DeviceCommand::Shutdown) | None => break Ok(()),
+            },
+            event = player_events.recv() => match event {
+                Some(event) => {
+                    if let Some(event) = translate(event) {
+                        let _ = events.send(event);
+                    }
+                }
+                None => break Err(anyhow::anyhow!("el reproductor de Spotify se detuvo")),
+            },
+            _ = health.tick() => {
+                if session.is_invalid() {
+                    break Err(anyhow::anyhow!("se perdió la conexión con Spotify"));
+                }
+            }
+        }
+    };
+
+    // Cerrar antes de soltar el player: su Drop espera al hilo que escribe.
+    ring.close();
+    player.stop();
+    session.shutdown();
+    result
+}
+
+fn translate(event: PlayerEvent) -> Option<DeviceEvent> {
+    match event {
+        PlayerEvent::Playing { position_ms, .. }
+        | PlayerEvent::Seeked { position_ms, .. }
+        | PlayerEvent::PositionChanged { position_ms, .. } => {
+            Some(DeviceEvent::Position(position_ms))
+        }
+        PlayerEvent::EndOfTrack { track_id, .. } => {
+            track_id.to_uri().ok().map(DeviceEvent::EndOfTrack)
+        }
+        PlayerEvent::Unavailable { track_id, .. } => {
+            track_id.to_uri().ok().map(DeviceEvent::Unavailable)
+        }
+        _ => None,
+    }
+}
+
+/// Sesión con las credenciales guardadas o, si faltan o ya no sirven, con un
+/// inicio de sesión en el navegador.
+async fn connect(
+    credentials_dir: PathBuf,
+    allow_login: bool,
+    events: &mpsc::Sender<DeviceEvent>,
+) -> anyhow::Result<Session> {
+    let cache = Cache::new(Some(credentials_dir), None, None, None)?;
+
+    if let Some(credentials) = cache.credentials() {
+        let session = Session::new(SessionConfig::default(), Some(cache.clone()));
+        match session.connect(credentials, true).await {
+            Ok(()) => return Ok(session),
+            Err(err) if err.kind == ErrorKind::PermissionDenied && allow_login => {
+                log::warn!("Spotify rechazó las credenciales guardadas: {err}");
+            }
+            Err(err) => return Err(err).context("no se pudo conectar con Spotify"),
+        }
+    }
+    anyhow::ensure!(allow_login, "hay que iniciar sesión en Spotify");
+
+    let _ = events.send(DeviceEvent::WaitingLogin);
+    let config = SessionConfig::default();
+    let client_id = config.client_id.clone();
+    let token = tokio::task::spawn_blocking(move || auth::playback_token(&client_id)).await??;
+    let session = Session::new(config, Some(cache));
+    session
+        .connect(Credentials::with_access_token(token), true)
+        .await
+        .context("no se pudo conectar con Spotify")?;
+    Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAIT: Duration = Duration::from_secs(2);
+
+    /// Corre `f` en otro hilo y avisa al terminar, para detectar bloqueos.
+    fn spawn(f: impl FnOnce() + Send + 'static) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    #[test]
+    fn full_ring_waits_and_keeps_every_sample() {
+        let ring = Arc::new(SpotifyRing::new(8));
+        let input: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        let (writer, expected) = (ring.clone(), input.clone());
+        let done = spawn(move || writer.write(&input));
+
+        let mut out = Vec::new();
+        let start = std::time::Instant::now();
+        while out.len() < expected.len() && start.elapsed() < WAIT {
+            ring.drain(&mut out, 6);
+        }
+        done.recv_timeout(WAIT).expect("el escritor quedó bloqueado");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn close_and_reset_release_a_blocked_writer() {
+        for release in [SpotifyRing::close, SpotifyRing::reset] {
+            let ring = Arc::new(SpotifyRing::new(4));
+            let writer = ring.clone();
+            let done = spawn(move || writer.write(&[1.0; 10]));
+            assert!(done.recv_timeout(Duration::from_millis(50)).is_err());
+
+            release(&ring);
+            done.recv_timeout(WAIT).expect("el escritor quedó bloqueado");
+            let mut out = Vec::new();
+            ring.drain(&mut out, 10);
+            assert!(out.is_empty(), "quedó audio de la pista anterior");
+        }
+    }
+
+    #[test]
+    fn closed_ring_discards_until_reset() {
+        let ring = SpotifyRing::new(4);
+        ring.close();
+        ring.write(&[1.0; 10]);
+        ring.reset();
+        ring.write(&[2.0; 2]);
+        let mut out = Vec::new();
+        ring.drain(&mut out, 10);
+        assert_eq!(out, [2.0, 2.0]);
     }
 }

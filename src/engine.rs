@@ -175,8 +175,8 @@ impl Engine {
         self.player.play();
     }
 
-    /// Saca la fuente de Spotify de rodio (cuando vuelve a local).
-    pub fn stop_playback(&self) {
+    /// Saca la fuente actual y deja la salida en pausa.
+    pub fn stop(&self) {
         self.player.clear();
     }
 
@@ -207,6 +207,24 @@ impl Engine {
 
     pub fn seek(&self, pos: Duration) -> Result<(), SeekError> {
         self.player.try_seek(pos)
+    }
+}
+
+/// Siguiente cuadro estéreo del anillo de Spotify, leyendo por bloques. Sin
+/// audio (carga o cambio de pista) devuelve silencio, para que la fuente siga
+/// viva. Va por cuadros completos para no cruzar los canales.
+fn next_ring_frame(ring: &SpotifyRing, buf: &mut Vec<f32>, pos: &mut usize) -> [f32; 2] {
+    if *pos >= buf.len() {
+        buf.clear();
+        *pos = 0;
+        ring.drain(buf, 2048);
+    }
+    match buf.get(*pos..*pos + 2) {
+        Some(frame) => {
+            *pos += 2;
+            [frame[0], frame[1]]
+        }
+        None => [0.0; 2],
     }
 }
 
@@ -336,31 +354,8 @@ impl Pipeline {
                     None => break 'collect,
                 },
                 PipeSource::Spotify { ring } => {
-                    if self.sp_pos >= self.sp_buf.len() {
-                        self.sp_buf.clear();
-                        self.sp_pos = 0;
-                        if ring.is_empty() {
-                            if ring.is_closed() {
-                                break 'collect;
-                            }
-                            // Pausa o carga: llenar el chunk con silencio
-                            // para mantener el hilo de audio alimentado.
-                            while self.in_buf.len() < need * self.file_channels {
-                                self.in_buf.push(0.0);
-                            }
-                            break 'collect;
-                        }
-                        ring.drain(&mut self.sp_buf, 8192);
-                        if self.sp_buf.is_empty() {
-                            while self.in_buf.len() < need * self.file_channels {
-                                self.in_buf.push(0.0);
-                            }
-                            break 'collect;
-                        }
-                    }
-                    let s = self.sp_buf[self.sp_pos];
-                    self.sp_pos += 1;
-                    self.in_buf.push(s);
+                    let frame = next_ring_frame(ring, &mut self.sp_buf, &mut self.sp_pos);
+                    self.in_buf.extend(frame);
                 }
             }
         }
@@ -419,25 +414,7 @@ impl Pipeline {
                 Some(frame)
             }
             PipeSource::Spotify { ring } => {
-                let mut frame = Vec::with_capacity(self.file_channels);
-                while frame.len() < self.file_channels {
-                    if self.sp_pos >= self.sp_buf.len() {
-                        self.sp_buf.clear();
-                        self.sp_pos = 0;
-                        if ring.is_empty() {
-                            if ring.is_closed() {
-                                return None;
-                            }
-                            // Pausa o carga: cuadro en silencio para que
-                            // rodio siga vivo y la onda se aplane.
-                            return Some(vec![0.0; self.file_channels]);
-                        }
-                        ring.drain(&mut self.sp_buf, 8192);
-                    }
-                    frame.push(self.sp_buf[self.sp_pos]);
-                    self.sp_pos += 1;
-                }
-                Some(frame)
+                Some(next_ring_frame(ring, &mut self.sp_buf, &mut self.sp_pos).to_vec())
             }
         }
     }

@@ -4990,6 +4990,7 @@ dependencies = [
  "keyring",
  "librespot-core",
  "librespot-discovery",
+ "librespot-oauth",
  "librespot-playback",
  "lofty",
  "log",

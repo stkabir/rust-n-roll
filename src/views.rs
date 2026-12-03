@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
-use crate::app::{RnrApp, SpotifyStatus, View};
+use crate::app::{PlaybackStatus, RnrApp, SpotifyStatus, View};
 use crate::playlist;
+use crate::spotify::auth;
 
 impl RnrApp {
     /// Barra de navegación izquierda estilo WMP.
@@ -427,38 +428,36 @@ impl RnrApp {
                     .show(ui, |ui| {
                         ui.set_width(width);
 
-                        // ——— Reproducción (zeroconf) — disponible siempre.
-                        match &self.spotify_status {
-                            SpotifyStatus::Ready(user) => {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "▶ Reproducción: conectado ({user})"
-                                    ))
-                                    .size(12.5)
-                                    .strong(),
-                                );
+                        // ——— Reproducción — disponible siempre.
+                        let gray = egui::Color32::GRAY;
+                        match self.spotify_playback.clone() {
+                            PlaybackStatus::Ready(user) => {
+                                ui.label(format!("Reproducción conectada ({user})"));
                             }
-                            SpotifyStatus::Pairing => {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "▶ Abre Spotify (celular o escritorio) y elige el \
-                                         dispositivo \"Rust'n'Roll\" en el selector de \
-                                         dispositivos. Ventana de 3 minutos.",
-                                    )
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(255, 220, 120)),
-                                );
+                            PlaybackStatus::Connecting => {
+                                ui.colored_label(gray, "Conectando con Spotify…");
                             }
-                            SpotifyStatus::Connecting => {
-                                ui.label(
-                                    egui::RichText::new("▶ Conectando a Spotify…")
-                                        .size(12.0)
-                                        .color(egui::Color32::GRAY),
-                                );
+                            PlaybackStatus::WaitingLogin => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Autoriza la reproducción en tu navegador.");
+                                    if ui.button("Cancelar").clicked() {
+                                        auth::cancel_login(auth::PLAYBACK_PORT);
+                                    }
+                                });
                             }
-                            _ => {
-                                if ui.button("▶ Emparejar con Spotify").clicked() {
-                                    self.connect_spotify();
+                            PlaybackStatus::Off => {
+                                if ui.button("Conectar reproducción").clicked() {
+                                    self.connect_spotify(true);
+                                }
+                                ui.colored_label(gray, "Requiere Spotify Premium.");
+                            }
+                            PlaybackStatus::Failed(msg) => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 120, 120),
+                                    format!("No se pudo reproducir: {msg}"),
+                                );
+                                if ui.button("Reconectar").clicked() {
+                                    self.connect_spotify(true);
                                 }
                             }
                         }
@@ -497,12 +496,12 @@ impl RnrApp {
                                         .clicked()
                                     {
                                         ctx.copy_text(
-                                            crate::spotify::auth::REDIRECT_URI.to_owned(),
+                                            auth::REDIRECT_URI.to_owned(),
                                         );
                                     }
                                     ui.label(
                                         egui::RichText::new(
-                                            crate::spotify::auth::REDIRECT_URI,
+                                            auth::REDIRECT_URI,
                                         )
                                         .family(egui::FontFamily::Name("mono".into()))
                                         .size(11.0)
@@ -533,7 +532,7 @@ impl RnrApp {
                                         let id = self.spotify_client_input.trim().to_owned();
                                         self.spotify_client_id = Some(id.clone());
                                         self.spotify_client = Some(Arc::new(Mutex::new(
-                                            crate::spotify::auth::build_client(
+                                            auth::build_client(
                                                 &id,
                                                 crate::config::Config::dir().join("token.json"),
                                             ),
@@ -608,45 +607,9 @@ impl RnrApp {
                                     .size(12.5)
                                     .color(egui::Color32::GRAY),
                                 );
-                            }
-                            SpotifyStatus::Connecting | SpotifyStatus::Pairing => {
-                                // Estado de reproducción ya mostrado arriba.
-                            }
-                            SpotifyStatus::Ready(user) => {
-                                ui.label(
-                                    egui::RichText::new(format!("Conectado: {user}"))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.button("Me gusta (100)").clicked() {
-                                        self.spotify_load_list(None);
-                                    }
-                                });
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new("Playlists")
-                                        .size(12.0)
-                                        .color(egui::Color32::GRAY),
-                                );
-                                let height = (full.height() - 300.0).clamp(140.0, 420.0);
-                                egui::ScrollArea::vertical()
-                                    .max_height(height)
-                                    .show(ui, |ui| {
-                                        let items = self.playlists.clone();
-                                        for (id, name) in items {
-                                            if ui
-                                                .selectable_label(false, egui::RichText::new(&name).size(12.5))
-                                                .clicked()
-                                            {
-                                                self.spotify_load_list(Some(id));
-                                            }
-                                        }
-                                        if !self.playlists_done && ui.button("Más…").clicked() {
-                                            self.spotify_more_playlists();
-                                        }
-                                    });
+                                if ui.button("Cancelar").clicked() {
+                                    self.cancel_spotify_login(SpotifyStatus::Idle);
+                                }
                             }
                             SpotifyStatus::Failed(msg) => {
                                 ui.label(
@@ -667,7 +630,7 @@ impl RnrApp {
                                 egui::RichText::new(format!(
                                     "Cola Spotify ({} · {}) — ▶▶/◀◀ avanzan aquí",
                                     self.spotify_queue.len(),
-                                    if self.spotify_paused { "pausada" } else { "sonando" }
+                                    if self.playing_spotify { "activa" } else { "detenida" }
                                 ))
                                 .size(11.5)
                                 .color(egui::Color32::GRAY),
@@ -692,7 +655,7 @@ impl RnrApp {
                                                 .selectable_label(is_current, text)
                                                 .clicked()
                                             {
-                                                self.spotify_play_index(i);
+                                                self.spotify_play_index(i, true);
                                             }
                                             ui.label(
                                                 egui::RichText::new(&item.artists)

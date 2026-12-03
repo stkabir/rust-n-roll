@@ -21,7 +21,7 @@ use crate::library::{self, ScanEvent};
 use crate::presets::{self, PresetEntry};
 use crate::queue::Queue;
 use crate::spotify::auth;
-use crate::spotify::device::{Device, DeviceEvent, SpotifyRing};
+use crate::spotify::device::{Device, DeviceEvent};
 use crate::spotify::{SpotifyFetch, SpotifyItem};
 use crate::smtc::{Smtc, SmtcCommand};
 
@@ -36,15 +36,22 @@ pub(crate) enum View {
     Spotify,
 }
 
-/// Estado de la conexión con Spotify.
+/// Estado de la biblioteca de Spotify (Web API).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SpotifyStatus {
     Idle,
     NoClientId,
     LoginPending,
-    Connecting,
-    Pairing,
     LibraryReady,
+    Failed(String),
+}
+
+/// Estado de la conexión para reproducir (librespot).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlaybackStatus {
+    Off,
+    Connecting,
+    WaitingLogin,
     Ready(String),
     Failed(String),
 }
@@ -112,12 +119,12 @@ pub struct RnrApp {
     pub(crate) spotify_client: Option<Arc<Mutex<rspotify::AuthCodePkceSpotify>>>,
     pub(crate) spotify_client_id: Option<String>,
     pub(crate) spotify_status: SpotifyStatus,
-    pub(crate) spotify_device: Option<Arc<Device>>,
+    pub(crate) spotify_playback: PlaybackStatus,
+    pub(crate) spotify_device: Option<Device>,
     pub(crate) spotify_events: Option<mpsc::Receiver<DeviceEvent>>,
     pub(crate) spotify_fetch_tx: mpsc::Sender<SpotifyFetch>,
     pub(crate) spotify_fetch_rx: mpsc::Receiver<SpotifyFetch>,
     pub(crate) playing_spotify: bool,
-    pub(crate) spotify_paused: bool,
     pub(crate) spotify_queue: Vec<SpotifyItem>,
     pub(crate) spotify_index: Option<usize>,
     pub(crate) spotify_now: Option<SpotifyItem>,
@@ -261,12 +268,12 @@ impl RnrApp {
             spotify_client: None,
             spotify_client_id: config.spotify_client_id.clone(),
             spotify_status: SpotifyStatus::Idle,
+            spotify_playback: PlaybackStatus::Off,
             spotify_device: None,
             spotify_events: None,
             spotify_fetch_tx,
             spotify_fetch_rx,
             playing_spotify: false,
-            spotify_paused: false,
             spotify_queue: Vec::new(),
             spotify_index: None,
             spotify_now: None,
@@ -289,26 +296,19 @@ impl RnrApp {
 
         // Spotify: cliente PKCE para la biblioteca (Web API) y estado inicial.
         if let Some(client_id) = config.spotify_client_id.clone() {
-            let client = Arc::new(Mutex::new(auth::build_client(
-                &client_id,
-                Config::dir().join("token.json"),
-            )));
-            app.spotify_client = Some(client.clone());
-            app.spotify_status = SpotifyStatus::LibraryReady;
-            match client.lock().unwrap().read_token_cache(true) {
-                Ok(Some(token)) if !token.is_expired() => {
-                    // Token vigente: la biblioteca está lista sin login.
-                }
-                Ok(_) => {
-                    app.spotify_status = SpotifyStatus::Idle;
-                }
-                Err(err) => {
-                    log::warn!("Cache de token de Spotify: {err}");
-                    app.spotify_status = SpotifyStatus::Idle;
-                }
+            let client = auth::build_client(&client_id, Config::dir().join("token.json"));
+            let has_token = auth::restore_token(&client);
+            app.spotify_client = Some(Arc::new(Mutex::new(client)));
+            if has_token {
+                app.spotify_status = SpotifyStatus::LibraryReady;
+                app.spotify_load_playlists();
             }
         } else {
             app.spotify_status = SpotifyStatus::NoClientId;
+        }
+        // Reproducción: reconectar sola si ya se inició sesión antes.
+        if Device::has_credentials(&Config::dir()) {
+            app.connect_spotify(false);
         }
 
         // SMTC: enganchar a la ventana del app.
@@ -415,7 +415,8 @@ impl RnrApp {
         {
             self.smtc_time_at = now;
             if self.playing_spotify {
-                let playing = !self.spotify_paused;
+                let playing = self.wants_play
+                    && self.engine.as_ref().is_some_and(|e| !e.is_paused());
                 let duration = self
                     .spotify_now
                     .as_ref()
@@ -522,25 +523,19 @@ impl RnrApp {
 
     // ——— Spotify (F5) ————————————————————————————————————————
 
-    /// Levanta el dispositivo de librespot (emparejamiento zeroconf la
-    /// primera vez; luego usa las credenciales cacheadas).
-    pub(crate) fn connect_spotify(&mut self) {
-        self.spotify_status = SpotifyStatus::Connecting;
-        // Reemplazar el dispositivo anterior si lo hay (los reintentos no
-        // deben apilar sesiones).
+    /// Conecta el reproductor en segundo plano. `allow_login` permite abrir el
+    /// navegador si no hay credenciales guardadas.
+    pub(crate) fn connect_spotify(&mut self, allow_login: bool) {
         if let Some(old) = self.spotify_device.take() {
             old.shutdown();
         }
-        self.spotify_events = None;
-        match Device::start(Config::dir(), 262_144) {
+        match Device::start(&Config::dir(), allow_login) {
             Ok((device, events)) => {
                 self.spotify_device = Some(device);
                 self.spotify_events = Some(events);
-                log::info!("Dispositivo Spotify iniciado");
+                self.spotify_playback = PlaybackStatus::Connecting;
             }
-            Err(err) => {
-                self.spotify_status = SpotifyStatus::Failed(format!("{err:#}"));
-            }
+            Err(err) => self.spotify_playback = PlaybackStatus::Failed(format!("{err:#}")),
         }
     }
 
@@ -553,32 +548,21 @@ impl RnrApp {
         self.login_started_at = Some(Instant::now());
         let tx = self.spotify_fetch_tx.clone();
         std::thread::spawn(move || {
-            log::info!("Spotify: hilo de login iniciado");
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut guard = match client.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        let _ = tx.send(SpotifyFetch::Err("client lock".into()));
-                        return;
-                    }
-                };
-                match auth::login_blocking(&mut guard) {
-                    Ok(token) => {
-                        drop(guard);
-                        let _ = tx.send(SpotifyFetch::Token(token));
-                    }
-                    Err(err) => {
-                        let _ = tx.send(SpotifyFetch::Err(format!("login: {err:#}")));
-                    }
-                }
-            }));
-            if result.is_err() {
-                log::error!("Spotify: panic durante el login");
-                let _ = tx.send(SpotifyFetch::Err(
-                    "panic durante el login (ver logs)".into(),
-                ));
-            }
+            let Ok(mut client) = client.lock() else {
+                return;
+            };
+            let _ = tx.send(match auth::login_blocking(&mut client) {
+                Ok(()) => SpotifyFetch::LoggedIn,
+                Err(err) => SpotifyFetch::LibraryErr(format!("{err:#}")),
+            });
         });
+    }
+
+    /// Abandona el login de la biblioteca y libera su puerto local.
+    pub(crate) fn cancel_spotify_login(&mut self, status: SpotifyStatus) {
+        self.login_started_at = None;
+        self.spotify_status = status;
+        auth::cancel_login(auth::LIBRARY_PORT);
     }
 
     /// Primera página de playlists del usuario.
@@ -607,7 +591,7 @@ impl RnrApp {
                     let _ = tx.send(SpotifyFetch::Playlists(items, more));
                 }
                 Err(err) => {
-                    let _ = tx.send(SpotifyFetch::Err(format!("playlists: {err}")));
+                    let _ = tx.send(SpotifyFetch::LibraryErr(format!("playlists: {err}")));
                 }
             }
         });
@@ -627,13 +611,19 @@ impl RnrApp {
             };
             let result = match playlist_id {
                 None => {
-                    // Me gusta.
-                    match guard.current_user_saved_tracks_manual(None, Some(100), Some(0)) {
-                        Ok(page) => Ok(items_from_tracks(
-                            page.items.into_iter().map(|s| s.track),
-                        )),
-                        Err(err) => Err(err.to_string()),
-                    }
+                    // Me gusta: la API entrega 50 por página.
+                    [0, 50]
+                        .into_iter()
+                        .map(|offset| {
+                            guard.current_user_saved_tracks_manual(None, Some(50), Some(offset))
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|pages| {
+                            items_from_tracks(
+                                pages.into_iter().flat_map(|p| p.items).map(|s| s.track),
+                            )
+                        })
+                        .map_err(|err| err.to_string())
                 }
                 Some(id) => match rspotify::model::PlaylistId::from_id_or_uri(&id) {
                     Ok(pid) => {
@@ -668,63 +658,15 @@ impl RnrApp {
         });
     }
 
-    /// Metadatos de la pista en reproducción (título, artista, portada).
-    fn spotify_request_meta(&mut self, uri: String) {
-        let Some(client) = self.spotify_client.clone() else {
-            return;
-        };
-        let tx = self.spotify_fetch_tx.clone();
-        std::thread::spawn(move || {
-            use rspotify::prelude::*;
-            let guard = match client.lock() {
-                Ok(guard) => guard,
-                Err(_) => return,
-            };
-            let meta = (|| -> anyhow::Result<SpotifyItem> {
-                let track_id = rspotify::model::TrackId::from_uri(&uri)?;
-                let track = guard.track(track_id, None)?;
-                let artists = track
-                    .artists
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let album = track.album.name.clone();
-                let art_url = track.album.images.first().map(|i| i.url.clone());
-                Ok(SpotifyItem {
-                    uri: uri.clone(),
-                    title: track.name,
-                    artists,
-                    album,
-                    duration_ms: track.duration.num_milliseconds() as u32,
-                    art_url,
-                })
-            })();
-            match meta {
-                Ok(mut item) => {
-                    let art = item
-                        .art_url
-                        .clone()
-                        .and_then(|url| fetch_bytes(&url).ok());
-                    let _ = tx.send(SpotifyFetch::Meta(item, art));
-                }
-                Err(err) => {
-                    let _ = tx.send(SpotifyFetch::Err(format!("meta: {err:#}")));
-                }
-            }
-        });
-    }
-
     fn poll_spotify(&mut self, ctx: &egui::Context) {
         // Timeout del login: si no hay novedades en 2 minutos, avisar.
         if self.spotify_status == SpotifyStatus::LoginPending
             && let Some(started) = self.login_started_at
             && started.elapsed() > Duration::from_secs(120)
         {
-            self.spotify_status = SpotifyStatus::Failed(
+            self.cancel_spotify_login(SpotifyStatus::Failed(
                 "el login tardó demasiado; inténtalo de nuevo".into(),
-            );
-            self.login_started_at = None;
+            ));
         }
 
         // Eventos del dispositivo.
@@ -736,58 +678,36 @@ impl RnrApp {
         }
         for event in events {
             match event {
-                DeviceEvent::Pairing => {
-                    log::info!("Spotify: esperando emparejamiento");
-                    self.spotify_status = SpotifyStatus::Pairing;
+                DeviceEvent::WaitingLogin => {
+                    self.spotify_playback = PlaybackStatus::WaitingLogin;
                 }
                 DeviceEvent::Connected(user) => {
-                    log::info!("Spotify conectado: {}", if user.is_empty() { "(usuario)" } else { &user });
-                    self.spotify_status = SpotifyStatus::Ready(if user.is_empty() {
-                        "tu cuenta".to_string()
-                    } else {
-                        user
-                    });
-                    self.playlists.clear();
-                    self.playlists_offset = 0;
-                    self.playlists_done = false;
-                    if self.spotify_client.is_some() {
-                        self.spotify_load_playlists();
-                    }
+                    log::info!("Spotify: reproductor conectado");
+                    self.spotify_playback = PlaybackStatus::Ready(user);
                 }
                 DeviceEvent::Error(msg) => {
                     log::error!("Spotify: {msg}");
-                    self.spotify_status = SpotifyStatus::Failed(msg);
-                    self.playing_spotify = false;
-                }
-                DeviceEvent::Playing(uri, pos) => {
-                    self.playing_spotify = true;
-                    self.spotify_paused = false;
-                    self.spotify_last_pos = Some(pos);
-                    if self
-                        .spotify_now
-                        .as_ref()
-                        .is_none_or(|t| t.uri != uri)
-                    {
-                        self.spotify_now = None;
-                        self.cover = None;
-                        self.cover_bytes = None;
-                        self.smtc_display = None;
-                        self.spotify_request_meta(uri);
-                    }                }
-                DeviceEvent::Paused(_uri, pos) => {
-                    self.spotify_paused = true;
-                    self.spotify_last_pos = Some(pos);
-                }
-                DeviceEvent::EndOfTrack(uri) => {
-                    if self
-                        .spotify_now
-                        .as_ref()
-                        .is_none_or(|t| t.uri == uri)
-                    {
-                        self.spotify_advance(ctx);
+                    self.spotify_playback = PlaybackStatus::Failed(msg);
+                    self.spotify_device = None;
+                    self.spotify_events = None;
+                    if self.playing_spotify {
+                        self.playing_spotify = false;
+                        self.wants_play = false;
+                        if let Some(engine) = &self.engine {
+                            engine.stop();
+                        }
                     }
                 }
-                DeviceEvent::Stopped => {}
+                DeviceEvent::Position(pos) => {
+                    if self.playing_spotify {
+                        self.spotify_last_pos = Some(pos);
+                    }
+                }
+                DeviceEvent::EndOfTrack(uri) => self.spotify_advance(&uri),
+                DeviceEvent::Unavailable(uri) => {
+                    log::warn!("Spotify: pista no disponible: {uri}");
+                    self.spotify_advance(&uri);
+                }
             }
         }
 
@@ -798,10 +718,13 @@ impl RnrApp {
         }
         for fetch in fetches {
             match fetch {
-                SpotifyFetch::Token(token) => {
-                    log::info!("Spotify: token recibido — biblioteca lista");
+                SpotifyFetch::LoggedIn => {
                     self.login_started_at = None;
                     self.spotify_status = SpotifyStatus::LibraryReady;
+                    self.playlists.clear();
+                    self.playlists_offset = 0;
+                    self.playlists_done = false;
+                    self.spotify_load_playlists();
                 }
                 SpotifyFetch::Playlists(items, more) => {
                     self.playlists.extend(items);
@@ -810,87 +733,110 @@ impl RnrApp {
                 }
                 SpotifyFetch::Items(items) => {
                     self.spotify_queue = items;
-                    self.spotify_index = Some(0);
-                    self.spotify_now = None;
-                    self.smtc_display = None;
-                    self.playing_spotify = true;
-                    self.spotify_paused = false;
-                    self.wants_play = true;
-                    if let (Some(device), Some(first)) =
-                        (&self.spotify_device, self.spotify_queue.first())
-                    {
-                        device.load(&first.uri);
-                        self.view = View::NowPlaying;
+                    self.spotify_index = None;
+                    if !self.spotify_queue.is_empty() {
+                        self.spotify_play_index(0, true);
                     }
                 }
-                SpotifyFetch::Meta(item, art) => {
-                    self.now_meta =
-                        Some((item.title.clone(), item.artists.clone(), item.album.clone()));
-                    if let Some(bytes) = art {
+                SpotifyFetch::Cover(uri, bytes) => {
+                    // Ignorar portadas de una pista que ya no suena.
+                    if self.playing_spotify
+                        && self.spotify_now.as_ref().is_some_and(|t| t.uri == uri)
+                    {
                         self.load_texture_from_bytes(ctx, &bytes);
                         self.cover_bytes = Some(bytes);
+                        self.smtc_display = None;
+                        self.update_smtc_display();
                     }
-                    self.spotify_now = Some(item);
-                    self.update_smtc_display();
                 }
-                SpotifyFetch::Err(msg) => {
+                SpotifyFetch::LibraryErr(msg) => {
                     log::warn!("Spotify: {msg}");
-                    self.login_started_at = None;
-                    if self.spotify_status == SpotifyStatus::LoginPending {
+                    // Si el usuario canceló, el estado ya es otro.
+                    if matches!(
+                        self.spotify_status,
+                        SpotifyStatus::LoginPending | SpotifyStatus::LibraryReady
+                    ) {
+                        self.login_started_at = None;
                         self.spotify_status = SpotifyStatus::Failed(msg);
                     }
                 }
+                SpotifyFetch::Err(msg) => log::warn!("Spotify: {msg}"),
             }
         }
     }
 
-    /// Siguiente pista de Spotify al terminar la actual.
-    fn spotify_advance(&mut self, ctx: &egui::Context) {
-        let next = self
-            .spotify_index
-            .map(|i| i + 1)
-            .filter(|i| *i < self.spotify_queue.len());
-        match next {
-            Some(i) => {
-                self.spotify_index = Some(i);
-                if let (Some(device), Some(item)) =
-                    (&self.spotify_device, self.spotify_queue.get(i))
-                {
-                    self.spotify_now = None;
-                    self.smtc_display = None;
-                    device.load(&item.uri);
-                    self.playing_spotify = true;
-                    self.spotify_paused = false;
-                    self.wants_play = true;
-                }
-            }
-            None => {
-                self.playing_spotify = false;
-                self.wants_play = false;
-                self.spotify_last_pos = None;
-                if let Some(device) = &self.spotify_device {
-                    device.stop();
-                }
-                if let Some(smtc) = &self.smtc {
-                    smtc.clear();
-                }
-            }
-        }
-    }
-
-    /// Reproduce la pista i de la cola de Spotify.
-    pub(crate) fn spotify_play_index(&mut self, i: usize) {
-        let Some(item) = self.spotify_queue.get(i) else {
+    /// La pista `uri` terminó o no se pudo cargar: pasar a la siguiente.
+    fn spotify_advance(&mut self, uri: &str) {
+        let Some(i) = self.spotify_index.filter(|_| self.playing_spotify) else {
             return;
         };
-        self.spotify_index = Some(i);
-        self.spotify_now = None;
-        self.smtc_display = None;
+        // Evento atrasado de una pista que el usuario ya cambió.
+        if self.spotify_queue.get(i).is_none_or(|t| t.uri != uri) {
+            return;
+        }
+        if i + 1 < self.spotify_queue.len() {
+            self.spotify_play_index(i + 1, false);
+        } else {
+            self.playing_spotify = false;
+            self.wants_play = false;
+            self.spotify_last_pos = None;
+            if let Some(smtc) = &self.smtc {
+                smtc.clear();
+            }
+        }
+    }
+
+    /// Reproduce la pista `i` de la cola de Spotify, conectando si hace falta.
+    /// `flush` corta lo que suena; sin él, la anterior termina completa.
+    pub(crate) fn spotify_play_index(&mut self, i: usize, flush: bool) {
+        let Some(item) = self.spotify_queue.get(i).cloned() else {
+            return;
+        };
+        if self.spotify_device.is_none() {
+            self.connect_spotify(true);
+        }
+        let (Some(device), Some(engine)) = (&self.spotify_device, &self.engine) else {
+            return;
+        };
+        device.load(&item.uri, flush);
+        if flush {
+            engine.play_spotify(device.ring.clone());
+        }
+
         self.playing_spotify = true;
-        self.spotify_paused = false;
         self.wants_play = true;
+        self.track = None;
+        self.seeking = false;
+        self.seek_value = None;
+        self.spotify_index = Some(i);
+        self.spotify_last_pos = Some(0);
+        self.cover = None;
+        self.cover_bytes = None;
+        self.now_meta = Some((item.title.clone(), item.artists.clone(), item.album.clone()));
+        if let Some(url) = item.art_url.clone() {
+            let uri = item.uri.clone();
+            let tx = self.spotify_fetch_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(match fetch_bytes(&url) {
+                    Ok(bytes) => SpotifyFetch::Cover(uri, bytes),
+                    Err(err) => SpotifyFetch::Err(format!("portada: {err:#}")),
+                });
+            });
+        }
+        self.spotify_now = Some(item);
+        self.update_smtc_display();
+    }
+
+    /// Suelta la reproducción de Spotify (al pasar a un archivo local).
+    fn stop_spotify(&mut self) {
+        if !self.playing_spotify {
+            return;
+        }
+        self.playing_spotify = false;
+        self.spotify_now = None;
+        self.spotify_last_pos = None;
         if let Some(device) = &self.spotify_device {
-            device.load(&item.uri);
+            device.stop();
         }
     }
 
@@ -925,7 +871,6 @@ impl RnrApp {
         }
     }
 
-    /// Comandos que llegan desde el overlay de Windows.
     /// Comandos que llegan desde el overlay de Windows.
     fn poll_smtc(&mut self, ctx: &egui::Context) {
         let mut commands = Vec::new();
@@ -1086,6 +1031,7 @@ impl RnrApp {
             anyhow::anyhow!("no hay dispositivo de audio")
         })?;
         let info = engine.play_file(path)?;
+        self.stop_spotify();
         self.load_cover(ctx, path);
         log::info!(
             "Reproduciendo {}: {} Hz · {} canales",
@@ -1147,19 +1093,8 @@ impl RnrApp {
 
     pub(crate) fn skip_next(&mut self, ctx: &egui::Context) {
         if self.playing_spotify {
-            let next = self
-                .spotify_index
-                .map(|i| i + 1)
-                .filter(|i| *i < self.spotify_queue.len());
-            if let (Some(device), Some(i)) = (&self.spotify_device, next) {
-                self.spotify_index = Some(i);
-                if let Some(item) = self.spotify_queue.get(i) {
-                    self.spotify_now = None;
-                    self.smtc_display = None;
-                    device.load(&item.uri);
-                    self.spotify_paused = false;
-                    self.wants_play = true;
-                }
+            if let Some(i) = self.spotify_index {
+                self.spotify_play_index(i + 1, true);
             }
             return;
         }
@@ -1175,20 +1110,8 @@ impl RnrApp {
 
     pub(crate) fn skip_prev(&mut self, ctx: &egui::Context) {
         if self.playing_spotify {
-            let prev = match self.spotify_index {
-                Some(0) => 0,
-                Some(i) => i - 1,
-                None => return,
-            };
-            if let (Some(device), Some(item)) =
-                (&self.spotify_device, self.spotify_queue.get(prev))
-            {
-                self.spotify_index = Some(prev);
-                self.spotify_now = None;
-                self.smtc_display = None;
-                device.load(&item.uri);
-                self.spotify_paused = false;
-                self.wants_play = true;
+            if let Some(i) = self.spotify_index {
+                self.spotify_play_index(i.saturating_sub(1), true);
             }
             return;
         }
@@ -1202,19 +1125,8 @@ impl RnrApp {
         }
     }
 
+    /// Pausar rodio también frena a Spotify: su anillo deja de vaciarse.
     pub(crate) fn toggle_play(&mut self) {
-        if self.playing_spotify {
-            if let Some(device) = &self.spotify_device {
-                if self.spotify_paused {
-                    device.play();
-                    self.spotify_paused = false;
-                } else {
-                    device.pause();
-                    self.spotify_paused = true;
-                }
-            }
-            return;
-        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -1669,13 +1581,10 @@ impl RnrApp {
                                 self.open_file(ctx);
                             }
 
-                            let paused = if self.playing_spotify {
-                                self.spotify_paused
-                            } else {
-                                self.engine
-                                    .as_ref()
-                                    .map_or(true, |e| e.is_paused() || !self.wants_play)
-                            };
+                            let paused = self
+                                .engine
+                                .as_ref()
+                                .is_none_or(|e| e.is_paused() || !self.wants_play);
                             let play_label = if paused { "Play" } else { "Pausa" };
                             if ui
                                 .add_sized([64.0, 30.0], egui::Button::new(play_label))
@@ -1732,7 +1641,9 @@ impl RnrApp {
                                 if resp.drag_stopped() {
                                     if self.playing_spotify {
                                         if let Some(device) = &self.spotify_device {
-                                            device.seek((value * 1000.0) as u32);
+                                            let ms = (value * 1000.0) as u32;
+                                            device.seek(ms);
+                                            self.spotify_last_pos = Some(ms);
                                         }
                                     } else if let Some(engine) = &self.engine {
                                         let _ = engine.seek(Duration::from_secs_f32(value));

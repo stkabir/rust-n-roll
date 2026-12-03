@@ -14,9 +14,13 @@ pub struct SpotifyItem {
 
 /// Resultados de las consultas a la Web API (hilos de fondo → UI).
 pub enum SpotifyFetch {
-    Token(String),
+    LoggedIn,
+    /// (uri, nombre) de cada playlist, y si quedan más páginas.
     Playlists(Vec<(String, String)>, bool),
     Items(Vec<SpotifyItem>),
-    Meta(SpotifyItem, Option<Vec<u8>>),
+    /// Portada de la pista con esa URI.
+    Cover(String, Vec<u8>),
+    /// Falló el login o la carga de playlists: la biblioteca no está lista.
+    LibraryErr(String),
     Err(String),
 }
