@@ -222,7 +222,7 @@ impl RnrApp {
             queue: Queue::new(),
             track: None,
             wants_play: false,
-            volume: config.volume.clamp(0.0, 1.0).max(0.05),
+            volume: config.volume.clamp(0.0, 1.0),
             muted: false,
             seek_value: None,
             seeking: false,

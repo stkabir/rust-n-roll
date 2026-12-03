@@ -293,9 +293,11 @@ impl Pipeline {
         };
 
         let in_buf = Vec::with_capacity(resampler.as_ref().map_or(2, |r| r.input_frames_max() + 8) * file_channels as usize);
-        let out_buf = Vec::with_capacity(
-            resampler.as_ref().map_or(2, |r| r.output_frames_max() + 8) * file_channels as usize,
-        );
+        // Con longitud real, no solo capacidad: el resampler escribe por índice.
+        let out_buf = vec![
+            0.0;
+            resampler.as_ref().map_or(0, |r| r.output_frames_max()) * file_channels as usize
+        ];
 
         Self {
             source,
@@ -514,5 +516,29 @@ impl Source for Pipeline {
         }
         self.tap.clear();
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Una fuente de 44.1 kHz debe seguir viva en un dispositivo de 48 kHz.
+    #[test]
+    fn resampled_source_keeps_producing_audio() {
+        let ring = Arc::new(SpotifyRing::new(100_000));
+        ring.write(&[0.5; 20_000]);
+        let pipeline = Pipeline::new(
+            PipeSource::Spotify { ring },
+            SPOTIFY_RATE,
+            SPOTIFY_CHANNELS,
+            48_000,
+            2,
+            Arc::new(TapRing::new(TAP_CAP)),
+            None,
+        );
+        let samples: Vec<f32> = pipeline.take(30_000).collect();
+        assert_eq!(samples.len(), 30_000);
+        assert!(samples.iter().any(|s| (s - 0.5).abs() < 0.05));
     }
 }

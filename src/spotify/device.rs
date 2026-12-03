@@ -68,7 +68,7 @@ pub struct SpotifyRing {
 }
 
 impl SpotifyRing {
-    fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self {
             state: Mutex::new(RingState {
                 buf: VecDeque::with_capacity(cap),
@@ -82,7 +82,7 @@ impl SpotifyRing {
 
     /// Escribe todo, esperando espacio. Si el anillo se cierra o se vacía
     /// con `reset` mientras espera, descarta el resto.
-    fn write(&self, mut samples: &[f32]) {
+    pub fn write(&self, mut samples: &[f32]) {
         let mut state = self.state.lock().unwrap();
         let generation = state.generation;
         while !samples.is_empty() {
@@ -399,5 +399,40 @@ mod tests {
         let mut out = Vec::new();
         ring.drain(&mut out, 10);
         assert_eq!(out, [2.0, 2.0]);
+    }
+
+    /// Prueba manual con la cuenta real: `cargo test live_playback -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "necesita credenciales de Spotify y red"]
+    fn live_playback() {
+        let _ = env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info,librespot=debug"),
+        )
+        .try_init();
+        let (device, events) = Device::start(&crate::config::Config::dir(), false).unwrap();
+        let engine = crate::engine::Engine::new().unwrap();
+        engine.set_volume(0.0);
+
+        // La segunda vuelta cubre el cambio de canción mientras otra suena.
+        for uri in ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:7qiZfU4dY1lWllzX7mPBI3"] {
+            device.load(uri, true);
+            engine.play_spotify(device.ring.clone());
+            let (mut peak, mut position) = (0.0f32, 0);
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(8) {
+                peak = engine.tap().drain_upto(48_000).iter().fold(peak, |p, s| p.max(s.abs()));
+                while let Ok(event) = events.try_recv() {
+                    println!("{:>6} ms  {event:?}", start.elapsed().as_millis());
+                    if let DeviceEvent::Position(ms) = event {
+                        position = ms;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            println!("{uri}: pico {peak}, posición {position} ms, paused={} ended={}", engine.is_paused(), engine.ended());
+            assert!(peak > 0.01, "no llegó audio (pico {peak})");
+            assert!(position > 3_000, "la posición no avanzó ({position} ms)");
+        }
+        device.shutdown();
     }
 }

@@ -9,11 +9,9 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 eframe = "0.37"
 env_logger = "0.11"
-futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 keyring = "4"
 librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-discovery = { version = "0.8", default-features = false, features = ["with-libmdns", "rustls-tls-webpki-roots"] }
 librespot-oauth = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-playback = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 lofty = "0.25"

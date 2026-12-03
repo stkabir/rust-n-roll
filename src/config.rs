@@ -66,7 +66,7 @@ impl Default for EqCfg {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub volume: f32,
@@ -83,6 +83,22 @@ pub struct Config {
     pub spotify_client_id: Option<String>,
     pub eq: EqCfg,
     pub window: WindowCfg,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            theme: Theme::default(),
+            preset: None,
+            presets_root: None,
+            last_dir: None,
+            music_folders: Vec::new(),
+            spotify_client_id: None,
+            eq: EqCfg::default(),
+            window: WindowCfg::default(),
+        }
+    }
 }
 
 impl Config {
