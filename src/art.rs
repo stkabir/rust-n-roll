@@ -15,6 +15,10 @@ const SIZE: u32 = 192;
 const LARGE: u32 = 640;
 /// Distingue a las portadas grandes en la caché.
 const LARGE_PREFIX: &str = "large:";
+/// Distingue a las desenfocadas, que sirven de fondo.
+const BLUR_PREFIX: &str = "blur:";
+/// Lado de la portada desenfocada: al ampliarla se suaviza todavía más.
+const BLURRED: u32 = 64;
 /// Al pasar de este número se sueltan las que no están a la vista.
 const MAX_ENTRIES: usize = 300;
 const WORKERS: usize = 4;
@@ -69,6 +73,11 @@ impl ArtCache {
         self.get(&format!("{LARGE_PREFIX}{key}")).or_else(|| self.get(key))
     }
 
+    /// Portada desenfocada, para usarla de fondo.
+    pub fn get_blurred(&mut self, key: &str) -> Option<egui::TextureHandle> {
+        self.get(&format!("{BLUR_PREFIX}{key}"))
+    }
+
     /// Recibe las portadas terminadas. Llamar una vez por cuadro.
     pub fn poll(&mut self, ctx: &egui::Context) {
         for (key, image) in self.done.try_iter() {
@@ -102,6 +111,12 @@ pub fn load(key: &str) -> Option<Vec<u8>> {
 }
 
 fn image(key: &str) -> Option<egui::ColorImage> {
+    if let Some(key) = key.strip_prefix(BLUR_PREFIX) {
+        let small = image::load_from_memory(&load(key)?).ok()?.thumbnail_exact(BLURRED, BLURRED);
+        let soft = image::imageops::blur(&small.to_rgba8(), 5.0);
+        let size = [BLURRED as usize; 2];
+        return Some(egui::ColorImage::from_rgba_unmultiplied(size, soft.as_raw()));
+    }
     match key.strip_prefix(LARGE_PREFIX) {
         // Spotify publica cada portada en varios tamaños; cambia el prefijo.
         Some(key) => load(&key.replace("ab67616d00001e02", "ab67616d0000b273"))

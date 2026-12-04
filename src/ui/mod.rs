@@ -4,6 +4,8 @@
 mod equalizer;
 mod library;
 mod lists;
+mod lyrics;
+mod settings;
 mod side;
 mod sidebar;
 pub mod songs;
@@ -15,7 +17,7 @@ mod transport;
 pub mod widgets;
 mod window;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, emath::{easing, GuiRounding}, vec2, Align, Color32, CursorIcon, Frame, Id, Layout, Margin, Rangef, Rect,
@@ -31,13 +33,16 @@ use theme::{body, display, Palette};
 use widgets::{describe, icon_button, menu, menu_item, paint_icon, text_in, Icon};
 
 /// Por debajo de este ancho queda una sola columna.
-const COMPACT: f32 = 760.0;
+pub const COMPACT: f32 = 760.0;
 /// Ancho necesario para ver las dos columnas completas.
 const WIDE: f32 = 1000.0;
 const BAR_HEIGHT: f32 = 92.0;
 /// Anchos posibles de las columnas izquierda y derecha.
 const LEFT: Rangef = Rangef { min: 200.0, max: 420.0 };
 const RIGHT: Rangef = Rangef { min: 260.0, max: 480.0 };
+/// Cuánto dura el título en el visor al empezar una canción y al mover el mouse.
+const TITLE_START: Duration = Duration::from_secs(5);
+const TITLE_HOVER: Duration = Duration::from_millis(2500);
 /// Lo que siempre le queda al centro.
 const CENTER: f32 = 360.0;
 /// Columna izquierda reducida a iconos.
@@ -81,14 +86,14 @@ impl RnrApp {
 
         let right_open = slide("side-open", self.side_open && !compact);
         let left_open = slide("sidebar-open", self.sidebar_open);
-        let rail = compact || (self.side_open && full.width() < WIDE);
+        // Sin espacio para la columna completa, no se puede abrir.
+        let narrow = compact || (self.side_open && full.width() < WIDE);
+        let rail = narrow || self.mini_sidebar;
         // La izquierda cede a la derecha su espacio mínimo.
         let free = full.width() - CENTER;
-        let left_width = if rail {
-            RAIL
-        } else {
-            self.columns[0].min(free - RIGHT.min * right_open).clamp(LEFT.min, LEFT.max)
-        };
+        let left_width =
+            self.columns[0].min(free - RIGHT.min * right_open).clamp(LEFT.min, LEFT.max);
+        let left_width = egui::lerp(left_width..=RAIL, slide("sidebar-rail", rail)).round();
         let right_width =
             self.columns[1].min(free - left_width * left_open).clamp(RIGHT.min, RIGHT.max);
         let (left, rest) =
@@ -107,7 +112,7 @@ impl RnrApp {
             );
             paint_zone(ui, left, k);
             let margin = vec2(if rail { 6.0 } else { 10.0 }, 8.0);
-            region(ui, "left", column, left, k, margin, |ui| self.draw_sidebar(ui, rail, k));
+            region(ui, "left", column, left, k, margin, |ui| self.draw_sidebar(ui, rail, narrow, k));
         }
         // Sin la columna derecha, los botones de la ventana van sobre el visor.
         let floating = right_open < 0.5;
@@ -343,32 +348,36 @@ impl RnrApp {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
         }
 
-        // Título en grande durante unos segundos al empezar cada canción.
+        // Título en grande al empezar cada canción y al mover el mouse sobre el visor.
+        if response.contains_pointer() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            self.scene_hover = Some(Instant::now());
+        }
+        let recent = |at: Option<Instant>, time| at.is_some_and(|at| at.elapsed() < time);
+        let show = self.keep_title
+            || recent(self.started_at, TITLE_START)
+            || recent(self.scene_hover, TITLE_HOVER);
+        let alpha = ui.ctx().animate_bool_with_time(Id::unique("scene-title"), show, 0.6);
         let area = free.shrink2(vec2(28.0, 24.0));
         let title = area.with_min_y(area.bottom() - 70.0).with_max_y(area.bottom() - 28.0);
         let artist = area.with_min_y(area.bottom() - 26.0);
         let painter = ui.painter().with_clip_rect(free);
         let mut overlay = ui.new_child(UiBuilder::new().max_rect(free));
         overlay.set_clip_rect(painter.clip_rect());
-        match (self.queue.current(), self.started_at) {
-            (None, _) => {
+        match self.queue.current() {
+            None => {
                 let logo = Rect::from_min_size(title.left_top() - vec2(0.0, 6.0), vec2(48.0, 48.0));
                 egui::Image::new(&self.logo).paint_at(&overlay, logo);
                 let hint = "Elige una canción para empezar";
                 text_in(&overlay, artist, hint, body(15.0), Color32::from_gray(190), Align::Min);
             }
-            (Some(song), Some(started)) => {
-                let t = started.elapsed().as_secs_f32();
-                let alpha = (t / 0.4).min((6.0 - t) / 1.2).clamp(0.0, 1.0);
-                if alpha > 0.0 {
-                    let light = Palette::on_scene(self.shown);
-                    let (bright, soft) =
-                        (light.mark.gamma_multiply(alpha), light.ink.gamma_multiply(alpha));
-                    text_in(&overlay, title, &song.title, display(30.0), bright, Align::Min);
-                    text_in(&overlay, artist, song.artist_label(), body(15.0), soft, Align::Min);
-                }
+            Some(song) if alpha > 0.0 => {
+                let light = Palette::on_scene(self.shown);
+                let (bright, soft) =
+                    (light.mark.gamma_multiply(alpha), light.ink.gamma_multiply(alpha));
+                text_in(&overlay, title, &song.title, display(30.0), bright, Align::Min);
+                text_in(&overlay, artist, song.artist_label(), body(15.0), soft, Align::Min);
             }
-            _ => {}
+            Some(_) => {}
         }
     }
 

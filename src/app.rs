@@ -28,6 +28,7 @@ use crate::ui::songs::LIKED_ART;
 use crate::ui::theme::{self, Palette};
 use crate::ui::tracks::Tracks;
 use crate::ui::widgets::Live;
+use crate::ui::COMPACT;
 
 const TICK: Duration = Duration::from_millis(16);
 /// Ritmo en pausa: el visor se mueve despacio.
@@ -54,7 +55,7 @@ pub(crate) enum Page {
     /// El álbum o la lista de `opened`.
     Opened,
     Equalizer,
-    Sources,
+    Settings,
     Themes,
 }
 
@@ -233,6 +234,12 @@ pub struct RnrApp {
     /// La interfaz se mueve con la música.
     pub(crate) animate: bool,
     pub(crate) sidebar_open: bool,
+    /// La columna izquierda está reducida a iconos.
+    pub(crate) mini_sidebar: bool,
+    /// El título de la canción no se quita del visor.
+    pub(crate) keep_title: bool,
+    /// Última vez que el mouse se movió sobre el visor.
+    pub(crate) scene_hover: Option<Instant>,
     /// Ancho elegido para las columnas izquierda y derecha.
     pub(crate) columns: [f32; 2],
     /// Colores con los que se aplicó el estilo vigente.
@@ -389,6 +396,9 @@ impl RnrApp {
             theme_name: String::new(),
             animate: config.animate,
             sidebar_open: !config.hide_sidebar,
+            mini_sidebar: config.mini_sidebar,
+            keep_title: config.keep_title,
+            scene_hover: None,
             columns: config.columns,
             styled: None,
             fullscreen: false,
@@ -1032,6 +1042,10 @@ impl RnrApp {
     pub(crate) fn show_content(&mut self) {
         self.page_hidden = false;
         self.shrink_scene();
+        // En ventanas angostas, la cola ocupa el lugar de la página.
+        if self.window_size[0] < COMPACT {
+            self.side_open = false;
+        }
     }
 
     /// Deshace `enlarge_scene`. Una página minimizada sigue así.
@@ -1060,6 +1074,9 @@ impl RnrApp {
         }
         if ctrl(Key::O) {
             self.open_file();
+        }
+        if ctrl(Key::Comma) {
+            self.open_settings();
         }
 
         // Mientras se escribe, los atajos de letras se desactivan.
@@ -1549,6 +1566,8 @@ impl RnrApp {
             animate: self.animate,
             crossfade: self.crossfade,
             damaged: false,
+            mini_sidebar: self.mini_sidebar,
+            keep_title: self.keep_title,
             hide_sidebar: !(self.sidebar_open || self.columns_before.0),
             columns: self.columns,
             sort: self.sort,
@@ -1603,8 +1622,10 @@ fn connect_output(
 }
 
 fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
-    let bytes = include_bytes!("../assets/logo/app-icon-64.png");
-    let image = image::load_from_memory(bytes).expect("logo incluido en el binario").to_rgba8();
+    let bytes = include_bytes!("../assets/logo/app-icon-256.png");
+    let image = image::load_from_memory(bytes).expect("logo incluido en el binario");
+    // Cerca del tamaño en que se ve: reducirlo mucho al pintar deja bordes dentados.
+    let image = image.resize(112, 112, image::imageops::FilterType::Lanczos3).to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)

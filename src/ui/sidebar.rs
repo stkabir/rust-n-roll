@@ -18,8 +18,8 @@ use crate::spotify::LibraryStatus;
 const ACCOUNT_HEIGHT: f32 = 52.0;
 
 impl RnrApp {
-    /// `rail`: solo iconos, cuando no cabe la columna completa.
-    pub(super) fn draw_sidebar(&mut self, ui: &mut Ui, rail: bool, p: &Palette) {
+    /// `rail`: solo iconos. `narrow`: no cabe la columna completa.
+    pub(super) fn draw_sidebar(&mut self, ui: &mut Ui, rail: bool, narrow: bool, p: &Palette) {
         let full = ui.available_rect_before_wrap();
         let (top, bottom) = full.split_top_bottom_at_y(full.bottom() - ACCOUNT_HEIGHT);
         let mut account = ui.new_child(UiBuilder::new().max_rect(bottom));
@@ -29,6 +29,7 @@ impl RnrApp {
         ui.scope_builder(UiBuilder::new().max_rect(top).layout(layout), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(top));
             ui.spacing_mut().item_spacing.y = 2.0;
+            self.draw_brand(ui, rail, narrow, p);
             if nav(ui, Icon::Home, "Inicio", self.page == Page::Home, rail, p) {
                 self.page = Page::Home;
                 self.show_content();
@@ -41,6 +42,10 @@ impl RnrApp {
                 self.show_tracks(Page::Songs);
             }
             if rail {
+                // El engrane de la cuenta no cabe aquí.
+                if nav(ui, Icon::Settings, "Ajustes (Ctrl+,)", self.page == Page::Settings, rail, p) {
+                    self.open_settings();
+                }
                 return;
             }
             // Va encima de la fila, para recibir sus propios clics.
@@ -50,6 +55,31 @@ impl RnrApp {
             ui.add_space(8.0);
             self.draw_library(ui, p);
         });
+    }
+
+    /// Logo, nombre de la app y el botón que minimiza la columna.
+    fn draw_brand(&mut self, ui: &mut Ui, rail: bool, narrow: bool, p: &Palette) {
+        const LOGO: f32 = 34.0;
+        let width = if rail { LOGO } else { ui.available_width() };
+        let (rect, _) = ui.allocate_exact_size(vec2(width, LOGO + 8.0), Sense::hover());
+        let x = if rail { rect.center().x } else { rect.left() + 22.0 };
+        let logo = Rect::from_center_size(Pos2::new(x, rect.top() + LOGO / 2.0), Vec2::splat(LOGO));
+        egui::Image::new(&self.logo).paint_at(ui, logo);
+        if !rail {
+            let name = Rect::from_min_max(logo.right_top() + vec2(10.0, 0.0), rect.max - vec2(40.0, 8.0));
+            text_in(ui, name, "Rust'n'Roll", display(18.0), p.mark, Align::Min);
+        }
+        let toggled = if rail {
+            !narrow && icon_button(ui, Icon::Sidebar, "Abrir columna", false, p).clicked()
+        } else {
+            let place = Rect::from_min_size(rect.right_top() + vec2(-38.0, 1.0), vec2(32.0, 32.0));
+            let mut corner = ui.new_child(UiBuilder::new().max_rect(place));
+            icon_button(&mut corner, Icon::Sidebar, "Minimizar columna", false, p).clicked()
+        };
+        if toggled {
+            self.mini_sidebar = !self.mini_sidebar;
+            self.save_config();
+        }
     }
 
     fn draw_add_button(&mut self, ui: &mut Ui, p: &Palette) {
@@ -208,7 +238,7 @@ impl RnrApp {
                 LibraryStatus::LoginPending => "Autoriza en el navegador",
                 _ => "Inicia sesión en Spotify",
             };
-            let text = rect.with_min_x(center.x + 32.0);
+            let text = rect.with_min_x(center.x + 32.0).with_max_x(rect.right() - 42.0);
             let (above, below) = text.split_top_bottom_at_y(text.center().y);
             let above = above.with_min_y(above.bottom() - 19.0);
             text_in(ui, above, name, body(14.0), p.ink, Align::Min);
@@ -220,6 +250,15 @@ impl RnrApp {
             .gap(4.0)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
         menu(popup, 250.0, p, |ui| self.draw_account_menu(ui, p));
+        if !rail {
+            // Va encima de la fila, para recibir sus propios clics.
+            let place = Rect::from_center_size(rect.right_center() - vec2(22.0, 0.0), vec2(32.0, 32.0));
+            let mut corner = ui.new_child(UiBuilder::new().max_rect(place));
+            let active = self.page == Page::Settings;
+            if icon_button(&mut corner, Icon::Settings, "Ajustes (Ctrl+,)", active, p).clicked() {
+                self.open_settings();
+            }
+        }
     }
 
     /// Foto elegida, la de Spotify o la inicial del nombre, con un punto que
@@ -273,20 +312,20 @@ impl RnrApp {
             }
             _ => {}
         }
-        let pages = [
-            ("Fuentes de música", Page::Sources),
-            ("Ecualizador", Page::Equalizer),
-            ("Temas", Page::Themes),
-        ];
-        let shown = if tools_fit(ui.ctx()) { 1 } else { pages.len() };
-        for (label, page) in pages.into_iter().take(shown) {
-            if menu_item(ui, label, self.page == page, p) {
-                self.page = page;
-                self.show_content();
-                ui.close();
+        // Ajustes tiene su engrane junto a la cuenta. Estas dos solo van aquí si
+        // no caben en la barra.
+        let pages = [("Ecualizador", Page::Equalizer), ("Temas", Page::Themes)];
+        let shown = !tools_fit(ui.ctx());
+        if shown {
+            for (label, page) in pages {
+                if menu_item(ui, label, self.page == page, p) {
+                    self.page = page;
+                    self.show_content();
+                    ui.close();
+                }
             }
+            menu_line(ui, p);
         }
-        menu_line(ui, p);
         self.draw_avatar_menu(ui, p);
     }
 

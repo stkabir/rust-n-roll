@@ -19,10 +19,7 @@ impl RnrApp {
             Page::Search => self.draw_search(ui, p),
             Page::Songs | Page::Opened => self.draw_tracks(ui, p),
             Page::Equalizer => self.draw_equalizer(ui, p),
-            Page::Sources => {
-                self.page_title(ui, "Fuentes de música", p);
-                self.draw_sources(ui, p);
-            }
+            Page::Settings => self.draw_settings(ui, p),
             Page::Themes => self.draw_themes(ui, p),
         }
     }
@@ -188,7 +185,7 @@ impl RnrApp {
             if self.spotify.library == LibraryStatus::NoClientId
                 && ui.button("Conectar Spotify").clicked()
             {
-                self.page = Page::Sources;
+                self.page = Page::Settings;
             }
         });
     }

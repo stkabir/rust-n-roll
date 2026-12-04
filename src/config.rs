@@ -67,6 +67,10 @@ pub struct Config {
     /// Listas fijadas, por su identidad.
     pub pins: Vec<String>,
     pub hide_sidebar: bool,
+    /// La columna izquierda está reducida a iconos.
+    pub mini_sidebar: bool,
+    /// El título de la canción no se quita del visor.
+    pub keep_title: bool,
     /// Ancho de las columnas izquierda y derecha.
     pub columns: [f32; 2],
     /// La interfaz se mueve con la música.
@@ -98,6 +102,8 @@ impl Default for Config {
             session_index: 0,
             pins: Vec::new(),
             hide_sidebar: false,
+            mini_sidebar: false,
+            keep_title: false,
             columns: [250.0, 310.0],
             animate: true,
             colors: Colors::default(),

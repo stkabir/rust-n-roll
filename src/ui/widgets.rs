@@ -47,6 +47,7 @@ pub enum Icon {
     Restore,
     Palette,
     Equalizer,
+    Settings,
 }
 
 pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -257,6 +258,17 @@ pub fn paint_icon_scaled(painter: &Painter, c: Pos2, icon: Icon, color: Color32,
                 line(&[(x, -7.5), (x, 7.5)]);
                 painter.circle_filled(at(x, y), 2.8 * scale, color);
             }
+        }
+        Icon::Settings => {
+            // Engrane de ocho dientes.
+            let tooth = std::f32::consts::TAU / 8.0;
+            let points = (0..8).flat_map(|i| {
+                [(-0.32, 6.0), (-0.2, 8.2), (0.2, 8.2), (0.32, 6.0)].map(|(turn, radius)| {
+                    c + scale * radius * egui::Vec2::angled((i as f32 + turn) * tooth)
+                })
+            });
+            painter.add(Shape::closed_line(points.collect(), stroke));
+            painter.circle_stroke(c, 2.6 * scale, stroke);
         }
         Icon::Fullscreen => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {

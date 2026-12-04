@@ -1,7 +1,7 @@
 //! Columna derecha: cola, recientes y letra.
 
 use eframe::egui::{
-    self, vec2, Align, Layout, Popup, PopupCloseBehavior, Rect, Sense, Ui,
+    self, vec2, Align, Layout, Popup, PopupCloseBehavior, Rect, Ui,
 };
 
 use super::songs::{paint_art, song_list, SongAction, SongList};
@@ -9,7 +9,6 @@ use super::lists::name_field;
 use super::theme::{body, display, Palette};
 use super::widgets::{chip, empty, icon_button, menu, menu_item, menu_line, menu_note, text_in, Icon};
 use crate::app::{song_count, RnrApp, Side, Undo};
-use crate::lyrics;
 
 /// Margen a los lados de la columna derecha.
 pub const SIDE_MARGIN: f32 = 14.0;
@@ -132,51 +131,6 @@ impl RnrApp {
         };
         if let Some(action) = song_list(ui, list, &mut self.art, p) {
             self.on_song(action, self.recents.clone());
-        }
-    }
-
-    fn draw_lyrics(&mut self, ui: &mut Ui, p: &Palette) {
-        let Some(song) = self.queue.current().cloned() else {
-            empty(ui, "Pon una canción para ver su letra.", p);
-            return;
-        };
-        let lines = match self.lyrics.get(&song) {
-            lyrics::State::Ready(lines) => lines.clone(),
-            lyrics::State::Loading => return empty(ui, "Buscando la letra…", p),
-            lyrics::State::Instrumental => return empty(ui, "Esta canción es instrumental.", p),
-            lyrics::State::Missing => return empty(ui, "No hay letra para esta canción.", p),
-            lyrics::State::Failed => {
-                empty(ui, "No se pudo buscar la letra.", p);
-                if ui.vertical_centered(|ui| ui.button("Reintentar").clicked()).inner {
-                    self.lyrics.retry();
-                }
-                return;
-            }
-        };
-        let current = lyrics::current(&lines, self.position_secs());
-        let mut seek = None;
-        egui::ScrollArea::vertical().id_salt(("lyrics", &song.id)).auto_shrink(false).show(ui, |ui| {
-            for (i, line) in lines.iter().enumerate() {
-                let color = if Some(i) == current { p.mark } else { p.muted };
-                let text = if line.text.is_empty() { "♪" } else { &line.text };
-                let text = egui::RichText::new(text).font(display(17.0)).color(color);
-                let sense = if line.at.is_some() { Sense::click() } else { Sense::hover() };
-                let response = ui.add(egui::Label::new(text).wrap().selectable(false).sense(sense));
-                if response.clicked() {
-                    seek = line.at;
-                }
-                // Seguir la letra solo al cambiar de línea, para poder leer adelante.
-                let key = egui::Id::unique("lyrics-line");
-                if Some(i) == current
-                    && ui.data(|d| d.get_temp::<usize>(key)) != Some(i)
-                {
-                    ui.data_mut(|d| d.insert_temp(key, i));
-                    response.scroll_to_me(Some(Align::Center));
-                }
-            }
-        });
-        if let Some(secs) = seek {
-            self.seek(secs);
         }
     }
 }

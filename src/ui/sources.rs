@@ -1,24 +1,14 @@
-//! Fuentes de música: carpetas y cuenta de Spotify, en un solo lugar.
+//! Fuentes de música de los ajustes: carpetas y cuenta de Spotify.
 
 use eframe::egui::{self, Ui};
 
-use super::theme::{display, Palette};
+use super::theme::Palette;
 use super::widgets::{row, row_action, Icon};
 use crate::app::RnrApp;
 use crate::spotify::{auth, LibraryStatus, PlaybackStatus};
 
 impl RnrApp {
-    pub(super) fn draw_sources(&mut self, ui: &mut Ui, p: &Palette) {
-        egui::ScrollArea::vertical().id_salt("sources").auto_shrink(false).show(ui, |ui| {
-            self.draw_folders(ui, p);
-            ui.add_space(20.0);
-            ui.label(egui::RichText::new("Spotify").font(display(17.0)).color(p.mark));
-            self.draw_spotify(ui, p);
-        });
-    }
-
-    fn draw_folders(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.label(egui::RichText::new("Carpetas").font(display(17.0)).color(p.mark));
+    pub(super) fn draw_folders(&mut self, ui: &mut Ui, p: &Palette) {
         let mut remove = None;
         for (i, folder) in self.music_folders.iter().enumerate() {
             let response = row(ui, folder, "", "", false, p);
@@ -45,7 +35,7 @@ impl RnrApp {
         });
     }
 
-    fn draw_spotify(&mut self, ui: &mut Ui, p: &Palette) {
+    pub(super) fn draw_spotify(&mut self, ui: &mut Ui, p: &Palette) {
         match self.spotify.library.clone() {
             LibraryStatus::NoClientId => return self.draw_spotify_setup(ui, p),
             LibraryStatus::Ready => {}

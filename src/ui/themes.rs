@@ -73,10 +73,6 @@ impl RnrApp {
             });
             ui.colored_label(p.muted, "Ejemplos: #6495ed, rgb(100, 149, 237), hsl(219, 79%, 66%)");
             self.draw_save_theme(ui, p);
-            ui.add_space(8.0);
-            if ui.checkbox(&mut self.animate, "Animar con la música").changed() {
-                self.save_config();
-            }
             ui.add_space(12.0);
         });
         // Guardar al soltar, no en cada paso mientras se arrastra.

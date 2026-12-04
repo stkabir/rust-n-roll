@@ -3,12 +3,12 @@
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{
-    self, pos2, vec2, Align, CursorIcon, EventFilter, Id, Key, Layout, Popup, Rangef, Rect, Role, Sense, Shape, Stroke, Ui,
+    self, pos2, vec2, Align, CursorIcon, EventFilter, Id, Key, Layout, Rangef, Rect, Role, Sense, Shape, Stroke, Ui,
     WidgetInfo,
 };
 
 use super::theme::{body, Palette};
-use super::widgets::{chip, empty, menu, menu_item, text_in};
+use super::widgets::{chip, empty, text_in};
 use crate::app::RnrApp;
 use crate::eq::{self, preset_gains, EQ_BANDS, EQ_LABELS, EQ_RANGE, PRESETS};
 
@@ -33,21 +33,6 @@ impl RnrApp {
                 ui.add_space(8.0);
                 save |= switch(ui, &mut enabled, "Ecualizador", p);
                 ui.colored_label(p.muted, if enabled { "Activado" } else { "Apagado" });
-                ui.add_space(8.0);
-                let label = |secs: f32| match secs {
-                    0.0 => "Sin mezcla".to_owned(),
-                    secs => format!("Mezcla de {secs} s"),
-                };
-                let button = ui
-                    .button(label(self.crossfade))
-                    .on_hover_text("Mezcla el final de un archivo con el inicio del siguiente");
-                menu(Popup::menu(&button).gap(4.0), 160.0, p, |ui| {
-                    for secs in [0.0, 3.0, 6.0, 12.0] {
-                        if menu_item(ui, &label(secs), self.crossfade == secs, p) {
-                            self.set_crossfade(secs);
-                        }
-                    }
-                });
             });
         });
         ui.horizontal_wrapped(|ui| {
