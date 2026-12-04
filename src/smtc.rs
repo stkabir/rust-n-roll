@@ -29,6 +29,8 @@ pub enum SmtcCommand {
     Pause,
     Next,
     Previous,
+    /// Reproducir o pausar, según el estado.
+    Toggle,
 }
 
 pub struct Smtc {

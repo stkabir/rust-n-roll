@@ -1,37 +1,49 @@
 //! Lista de canciones compartida por la biblioteca, la búsqueda y la cola.
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, Popup, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    self, pos2, vec2, Align, Popup, Rect, Response, Sense, Stroke, StrokeKind, Ui,
 };
 
-use super::theme::{body, Palette, PINK};
+use super::theme::{body, Palette};
 use super::widgets::{
-    describe, fmt_time, paint_icon, row_action, scroll_rows, text_in, Icon,
+    describe, fmt_time, menu, menu_item, menu_line, menu_note, paint_icon_scaled, paint_playing, row_action, scroll_rows, text_in, Icon,
 };
 use crate::app::{song_count, RnrApp};
 use crate::art::ArtCache;
 use crate::song::{Song, UNKNOWN};
 
 pub const HEIGHT: f32 = 52.0;
+/// Portada de las canciones favoritas: un corazón con los colores del tema.
+pub const LIKED_ART: &str = "liked";
 
 pub enum SongAction {
     Play(usize),
     PlayNext(usize),
     Add(usize),
+    /// Elegir una lista para agregarla.
+    AddToList(usize),
     OpenAlbum(usize),
     Remove(usize),
     Move(usize, usize),
 }
 
+/// Dónde se muestra una canción: cambia lo que se puede hacer con ella.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Place {
+    Library,
+    Queue,
+    /// Lista guardada en este equipo.
+    List,
+}
+
 pub struct SongList<'a> {
     pub id: &'a str,
     pub songs: &'a [Song],
-    /// Canción que se marca como actual, por posición o por identidad.
-    pub current_index: Option<usize>,
+    /// Canción que se marca como actual.
     pub current_id: Option<&'a str>,
     /// Encabezado que va antes de la canción con ese índice.
     pub split: Option<(usize, &'a str)>,
-    /// Es la cola: se puede ordenar arrastrando y quitar canciones.
+    /// Es lo que sigue en la cola: se puede ordenar arrastrando y quitar canciones.
     pub queue: bool,
 }
 
@@ -52,69 +64,96 @@ pub fn song_list(ui: &mut Ui, list: SongList, art: &mut ArtCache, p: &Palette) -
             i -= usize::from(row > at);
         }
         let song = &list.songs[i];
-        let current = list.current_index == Some(i) || list.current_id == Some(song.id.as_str());
+        let current = list.current_id == Some(song.id.as_str());
         let end = if song.duration > 0.0 { fmt_time(song.duration) } else { String::new() };
         let sense = if list.queue { Sense::click_and_drag() } else { Sense::click() };
         let key = song.art.as_deref();
         let response = media_row(ui, key, &song.title, song.artist_label(), &end, current, sense, art, p);
 
-        let (icon, label) = if list.queue {
-            (Icon::Close, "Quitar de la cola")
-        } else {
-            (Icon::Plus, "Agregar a la cola")
-        };
-        let clicked_action = !(list.queue && current) && row_action(ui, &response, icon, label, p);
-        if clicked_action {
-            action = Some(if list.queue { SongAction::Remove(i) } else { SongAction::Add(i) });
-        } else if response.clicked() {
-            action = Some(SongAction::Play(i));
+        let place = if list.queue { Place::Queue } else { Place::Library };
+        if let Some(chosen) = song_actions(ui, &response, song, i, place, p) {
+            action = Some(chosen);
         }
-        if list.queue {
-            response.dnd_set_drag_payload(i);
-            if let Some(from) = response.dnd_hover_payload::<usize>() {
-                let rect = response.rect;
-                let y = if *from < i { rect.bottom() } else { rect.top() };
-                let line = [pos2(rect.left(), y), pos2(rect.right(), y)];
-                ui.painter().line_segment(line, Stroke::new(2.0, p.accent));
-            }
-            if let Some(from) = response.dnd_release_payload::<usize>() {
-                action = Some(SongAction::Move(*from, i));
-            }
+        if list.queue && let Some(moved) = drag_song(ui, &response, Place::Queue, i, p) {
+            action = Some(moved);
         }
-        Popup::context_menu(&response).show(|ui| {
-            if let Some(chosen) = song_menu(ui, song, i, list.queue, p) {
-                action = Some(chosen);
-            }
-        });
     });
     action
 }
 
-fn song_menu(ui: &mut Ui, song: &Song, i: usize, queue: bool, p: &Palette) -> Option<SongAction> {
+/// Permite ordenar arrastrando. Solo acepta canciones del mismo lugar.
+pub fn drag_song(ui: &Ui, response: &Response, place: Place, i: usize, p: &Palette) -> Option<SongAction> {
+    response.dnd_set_drag_payload((place, i));
+    if let Some(from) = response.dnd_hover_payload::<(Place, usize)>()
+        && from.0 == place
+    {
+        let rect = response.rect;
+        let y = if from.1 < i { rect.bottom() } else { rect.top() };
+        let line = [pos2(rect.left(), y), pos2(rect.right(), y)];
+        ui.painter().line_segment(line, Stroke::new(2.0, p.accent));
+    }
+    response
+        .dnd_release_payload::<(Place, usize)>()
+        .filter(|from| from.0 == place && from.1 != i)
+        .map(|from| SongAction::Move(from.1, i))
+}
+
+/// Clic, botón de la fila y menú contextual de una canción.
+pub fn song_actions(
+    ui: &Ui,
+    response: &Response,
+    song: &Song,
+    i: usize,
+    place: Place,
+    p: &Palette,
+) -> Option<SongAction> {
+    let queue = place == Place::Queue;
+    let (icon, label) =
+        if queue { (Icon::Close, "Quitar de la cola") } else { (Icon::Plus, "Agregar a la cola") };
     let mut action = None;
-    ui.set_min_width(190.0);
-    if ui.button("Reproducir").clicked() {
+    if row_action(ui, response, 82.0, icon, label, p) {
+        action = Some(if queue { SongAction::Remove(i) } else { SongAction::Add(i) });
+    } else if response.clicked() {
         action = Some(SongAction::Play(i));
     }
-    if !queue {
-        if ui.button("Reproducir después").clicked() {
+    menu(Popup::context_menu(response), 190.0, p, |ui| {
+        if let Some(chosen) = song_menu(ui, song, i, place, p) {
+            action = Some(chosen);
+        }
+    });
+    action
+}
+
+fn song_menu(ui: &mut Ui, song: &Song, i: usize, place: Place, p: &Palette) -> Option<SongAction> {
+    let mut action = None;
+    if menu_item(ui, "Reproducir", false, p) {
+        action = Some(SongAction::Play(i));
+    }
+    if place != Place::Queue {
+        if menu_item(ui, "Reproducir después", false, p) {
             action = Some(SongAction::PlayNext(i));
         }
-        if ui.button("Agregar a la cola").clicked() {
+        if menu_item(ui, "Agregar a la cola", false, p) {
             action = Some(SongAction::Add(i));
         }
     }
-    if !song.album.is_empty() && song.album != UNKNOWN && ui.button("Ver álbum").clicked() {
+    if menu_item(ui, "Agregar a una lista…", false, p) {
+        action = Some(SongAction::AddToList(i));
+    }
+    if place == Place::List && menu_item(ui, "Quitar de la lista", false, p) {
+        action = Some(SongAction::Remove(i));
+    }
+    if !song.album.is_empty() && song.album != UNKNOWN && menu_item(ui, "Ver álbum", false, p) {
         action = Some(SongAction::OpenAlbum(i));
     }
     if let Some(url) = song.web_url()
-        && ui.button("Abrir en Spotify").clicked()
+        && menu_item(ui, "Abrir en Spotify", false, p)
     {
         let _ = webbrowser::open(&url);
     }
     if let Some(quality) = &song.quality {
-        ui.separator();
-        ui.colored_label(p.muted, quality);
+        menu_line(ui, p);
+        menu_note(ui, quality, p);
     }
     action
 }
@@ -142,40 +181,83 @@ pub fn media_row(
         let stroke = Stroke::new(1.5, p.accent);
         ui.painter().rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
     }
-    let cover = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(40.0, 40.0));
-    paint_cover(ui, cover, art_key, art, p);
-    if current {
-        ui.painter().rect_filled(cover, 6.0, Color32::from_black_alpha(150));
-        paint_icon(ui.painter(), cover.center(), Icon::Wave, PINK);
-    }
-
-    let title_color = if current { p.live } else { p.ink };
-    let mut text = rect.with_min_x(cover.right() + 12.0);
-    text.max.x -= 12.0;
+    let mut content = rect;
     if !end.is_empty() {
-        let end_rect = text.with_min_x(text.right() - 44.0);
+        let end_rect = rect.with_min_x(rect.right() - 56.0).with_max_x(rect.right() - 12.0);
         text_in(ui, end_rect, end, body(13.0), p.muted, Align::Max);
-        text.max.x -= 56.0;
+        content.max.x -= 56.0;
     }
-    if detail.is_empty() {
-        text_in(ui, text, title, body(14.0), title_color, Align::Min);
-    } else {
-        let (above, below) = text.split_top_bottom_at_y(text.center().y);
-        text_in(ui, above.with_min_y(above.bottom() - 20.0), title, body(14.0), title_color, Align::Min);
-        text_in(ui, below.with_max_y(below.top() + 18.0), detail, body(12.5), p.muted, Align::Min);
-    }
+    paint_media(ui, content, art_key, title, detail, current, art, p);
     describe(&response, title);
     response
 }
 
-pub fn paint_cover(ui: &Ui, rect: Rect, key: Option<&str>, art: &mut ArtCache, p: &Palette) {
-    match key.and_then(|key| art.get(key)) {
-        Some(texture) => egui::Image::new(&texture).corner_radius(6).paint_at(ui, rect),
-        None => {
-            ui.painter().rect_filled(rect, 6.0, p.raised);
-            paint_icon(ui.painter(), rect.center(), Icon::Wave, p.muted);
-        }
+/// Portada y dos líneas de texto.
+pub fn paint_media(
+    ui: &Ui,
+    rect: Rect,
+    art_key: Option<&str>,
+    title: &str,
+    detail: &str,
+    current: bool,
+    art: &mut ArtCache,
+    p: &Palette,
+) {
+    let cover = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(40.0, 40.0));
+    paint_cover(ui, cover, art_key, art, p);
+    if current {
+        ui.painter().rect_filled(cover, 6.0, p.accent.gamma_multiply(0.85));
+        paint_playing(ui, cover.center(), p.on_accent);
     }
+    let color = if current { p.mark } else { p.ink };
+    let text = rect.with_min_x(cover.right() + 12.0).with_max_x(rect.right() - 12.0);
+    if detail.is_empty() {
+        text_in(ui, text, title, body(14.0), color, Align::Min);
+    } else {
+        let (above, below) = text.split_top_bottom_at_y(text.center().y);
+        text_in(ui, above.with_min_y(above.bottom() - 20.0), title, body(14.0), color, Align::Min);
+        text_in(ui, below.with_max_y(below.top() + 18.0), detail, body(12.5), p.muted, Align::Min);
+    }
+}
+
+pub fn paint_cover(ui: &Ui, rect: Rect, key: Option<&str>, art: &mut ArtCache, p: &Palette) {
+    let texture = key.filter(|key| *key != LIKED_ART).and_then(|key| art.get(key));
+    paint_texture(ui, rect, key, texture, 6, p);
+}
+
+/// Portada grande, recortada si `rect` no es cuadrado.
+pub fn paint_art(
+    ui: &Ui,
+    rect: Rect,
+    key: Option<&str>,
+    radius: u8,
+    art: &mut ArtCache,
+    p: &Palette,
+) {
+    let texture = key.filter(|key| *key != LIKED_ART).and_then(|key| art.get_large(key));
+    paint_texture(ui, rect, key, texture, radius, p);
+}
+
+fn paint_texture(
+    ui: &Ui,
+    rect: Rect,
+    key: Option<&str>,
+    texture: Option<egui::TextureHandle>,
+    radius: u8,
+    p: &Palette,
+) {
+    if let Some(texture) = texture {
+        let cut = (1.0 - rect.height() / rect.width()).max(0.0) / 2.0;
+        let uv = Rect::from_min_max(pos2(0.0, cut), pos2(1.0, 1.0 - cut));
+        egui::Image::new(&texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
+        return;
+    }
+    let liked = key == Some(LIKED_ART);
+    let (fill, icon, color) =
+        if liked { (p.accent, Icon::HeartFull, p.on_accent) } else { (p.raised, Icon::Wave, p.muted) };
+    ui.painter().rect_filled(rect, radius, fill);
+    // Los iconos miden unos 18 px; aquí crecen con la portada.
+    paint_icon_scaled(ui.painter(), rect.center(), icon, color, (rect.width().min(rect.height()) / 46.0).max(1.0));
 }
 
 impl RnrApp {
@@ -191,6 +273,7 @@ impl RnrApp {
                 self.notify(format!("\"{}\" se agregó a la cola.", songs[i].title));
                 self.queue.add(vec![songs[i].clone()]);
             }
+            SongAction::AddToList(i) => self.pick_playlist(vec![songs[i].clone()]),
             SongAction::OpenAlbum(i) => self.open_album_of(&songs[i]),
             SongAction::Remove(i) => self.queue.remove(i),
             SongAction::Move(from, to) => self.queue.move_to(from, to),

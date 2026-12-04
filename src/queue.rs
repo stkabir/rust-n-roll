@@ -34,15 +34,30 @@ pub enum Repeat {
     Off,
     /// Repetir la lista completa.
     All,
+    /// Repetir la canción actual.
+    One,
+}
+
+impl Repeat {
+    /// El modo que sigue al pulsar el botón.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
 }
 
 /// Copia de la cola, para deshacer.
-pub struct Snapshot(Vec<Song>, Option<usize>);
+pub struct Snapshot(Vec<Song>, Vec<usize>, Option<usize>, bool);
 
 pub struct Queue {
     items: Vec<Song>,
+    /// Lugar de cada canción sin el aleatorio, en paralelo a `items`.
+    order: Vec<usize>,
     index: Option<usize>,
-    pub shuffle: bool,
+    shuffle: bool,
     pub repeat: Repeat,
     /// Generador para el aleatorio.
     rng: SmallRng,
@@ -52,6 +67,7 @@ impl Queue {
     pub fn new(items: Vec<Song>, index: usize) -> Self {
         let index = (index < items.len()).then_some(index);
         Self {
+            order: (0..items.len()).collect(),
             items,
             index,
             shuffle: false,
@@ -72,8 +88,53 @@ impl Queue {
         self.index
     }
 
+    /// Lo que sigue después de la actual, en el orden en que va a sonar.
+    pub fn upcoming(&self) -> &[Song] {
+        &self.items[self.index.map_or(0, |i| i + 1)..]
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    /// Revuelve lo que falta por sonar, o devuelve la cola a su orden.
+    pub fn set_shuffle(&mut self, on: bool) {
+        if on == self.shuffle {
+            return;
+        }
+        self.shuffle = on;
+        if on {
+            self.shuffle_from(self.index.map_or(0, |i| i + 1));
+            return;
+        }
+        let mut all: Vec<(usize, usize)> = self.order.iter().copied().zip(0..).collect();
+        all.sort();
+        self.index = self.index.and_then(|i| all.iter().position(|(_, at)| *at == i));
+        self.items = all.iter().map(|(_, at)| self.items[*at].clone()).collect();
+        self.renumber();
+    }
+
+    /// Posición al azar en una lista de ese tamaño, que no puede ser 0.
+    pub fn random(&mut self, len: usize) -> usize {
+        self.rng.below(len)
+    }
+
+    fn shuffle_from(&mut self, start: usize) {
+        for i in (start + 1..self.items.len()).rev() {
+            let j = start + self.rng.below(i + 1 - start);
+            self.items.swap(i, j);
+            self.order.swap(i, j);
+        }
+    }
+
+    fn renumber(&mut self) {
+        self.order = (0..self.items.len()).collect();
+    }
+
     /// Agrega al final. La primera canción de una cola vacía queda como actual.
     pub fn add(&mut self, songs: Vec<Song>) {
+        let last = self.order.iter().max().map_or(0, |n| n + 1);
+        self.order.extend(last..last + songs.len());
         self.items.extend(songs);
         if self.index.is_none() && !self.items.is_empty() {
             self.index = Some(0);
@@ -83,20 +144,65 @@ impl Queue {
     /// Inserta justo después de la actual.
     pub fn add_next(&mut self, song: Song) {
         let at = self.index.map_or(0, |i| i + 1);
+        // En el orden original también queda justo después de la actual.
+        let place = self.index.map_or(0, |i| self.order[i] + 1);
+        for n in self.order.iter_mut().filter(|n| **n >= place) {
+            *n += 1;
+        }
         self.items.insert(at, song);
+        self.order.insert(at, place);
         self.index.get_or_insert(0);
     }
 
-    /// Reemplaza la cola y deja como actual la canción `start`.
+    /// Reemplaza la cola y deja como actual la canción `start`. Con el
+    /// aleatorio, esa va primero y las demás se revuelven.
     pub fn play_from(&mut self, songs: Vec<Song>, start: usize) {
         self.index = (start < songs.len()).then_some(start);
         self.items = songs;
+        self.renumber();
+        if self.shuffle && let Some(i) = self.index {
+            self.items.swap(0, i);
+            self.order.swap(0, i);
+            self.index = Some(0);
+            self.shuffle_from(1);
+        }
+    }
+
+    /// Reemplaza lo que sigue, sin tocar la actual.
+    pub fn set_upcoming(&mut self, songs: Vec<Song>) {
+        self.items.truncate(self.index.map_or(0, |i| i + 1));
+        self.items.extend(songs);
+        self.renumber();
     }
 
     pub fn select(&mut self, i: usize) {
         if i < self.items.len() {
             self.index = Some(i);
         }
+    }
+
+    /// Pasa a esa canción si está en la cola, de preferencia a la más cercana.
+    pub fn select_id(&mut self, id: &str) -> bool {
+        let here = self.index.unwrap_or(0);
+        let found = (0..self.items.len())
+            .filter(|i| self.items[*i].id == id)
+            .min_by_key(|i| (i.abs_diff(here), *i < here));
+        self.index = found.or(self.index);
+        found.is_some()
+    }
+
+    /// Canciones de Spotify seguidas alrededor de la actual, y cuál es esta.
+    pub fn spotify_run(&self) -> (Vec<String>, usize) {
+        let Some(current) = self.index else {
+            return (Vec::new(), 0);
+        };
+        let before = self.items[..current].iter().rev().take_while(|s| s.is_spotify()).count();
+        let uris = self.items[current - before..]
+            .iter()
+            .take_while(|s| s.is_spotify())
+            .map(|s| s.id.clone())
+            .collect();
+        (uris, before)
     }
 
     /// Mueve una canción sin cambiar cuál es la actual.
@@ -106,6 +212,10 @@ impl Queue {
         }
         let song = self.items.remove(from);
         self.items.insert(to, song);
+        if self.shuffle {
+            let place = self.order.remove(from);
+            self.order.insert(to, place);
+        }
         self.index = self.index.map(|i| {
             if i == from {
                 to
@@ -125,24 +235,21 @@ impl Queue {
             return;
         }
         self.items.remove(i);
+        self.order.remove(i);
         self.index = self.index.map(|current| current - usize::from(i < current));
     }
 
-    /// Deja solo la canción actual.
-    pub fn clear(&mut self) {
-        self.items = self.current().cloned().into_iter().collect();
-        self.index = (!self.items.is_empty()).then_some(0);
-    }
-
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot(self.items.clone(), self.index)
+        Snapshot(self.items.clone(), self.order.clone(), self.index, self.shuffle)
     }
 
     /// Recupera una copia. Si mientras tanto cambió la canción, la conserva.
-    pub fn restore(&mut self, Snapshot(items, index): Snapshot) {
+    pub fn restore(&mut self, Snapshot(items, order, index, shuffle): Snapshot) {
         let current = self.current().cloned();
         self.items = items;
+        self.order = order;
         self.index = index;
+        self.shuffle = shuffle;
         if let Some(song) = current
             && self.current() != Some(&song)
         {
@@ -163,15 +270,19 @@ impl Queue {
         self.current()
     }
 
-    fn next_index(&mut self, auto: bool) -> Option<usize> {
+    /// La que sigue, sin cambiar de canción.
+    pub fn peek(&self, auto: bool) -> Option<&Song> {
+        self.items.get(self.next_index(auto)?)
+    }
+
+    fn next_index(&self, auto: bool) -> Option<usize> {
         let len = self.items.len();
         if len == 0 {
             return None;
         }
         let i = self.index.unwrap_or(0);
-        if self.shuffle && len > 1 {
-            // Cualquiera menos la actual.
-            return Some((i + 1 + self.rng.below(len - 1)) % len);
+        if auto && self.repeat == Repeat::One {
+            return Some(i);
         }
         if i + 1 < len {
             Some(i + 1)
@@ -233,8 +344,8 @@ mod tests {
         let mut queue = mixed();
         queue.select(1);
         let before = queue.snapshot();
-        queue.clear();
-        assert_eq!(queue.items().len(), 1);
+        queue.set_upcoming(Vec::new());
+        assert_eq!(queue.items().len(), 2);
         queue.restore(before);
         assert_eq!(queue.items().len(), 3);
         assert_eq!(queue.current().unwrap().title, "b");
@@ -248,5 +359,39 @@ mod tests {
         queue.restore(before);
         assert_eq!(queue.items().len(), 4);
         assert_eq!(queue.current().unwrap().title, "z");
+    }
+
+    #[test]
+    fn shuffle_keeps_the_current_song_and_can_be_undone() {
+        let songs: Vec<Song> = (0..40).map(|i| song(&format!("{i}"), &format!("{i}"), i)).collect();
+        let titles = |q: &Queue| q.items().iter().map(|s| s.title.clone()).collect::<Vec<_>>();
+        let mut queue = Queue::new(songs, 5);
+        let before = titles(&queue);
+        queue.set_shuffle(true);
+        assert_eq!(queue.current().unwrap().title, "5");
+        assert_ne!(titles(&queue), before);
+
+        // Los cambios hechos con el aleatorio se conservan al apagarlo.
+        queue.add_next(song("x", "x", 1));
+        queue.add(vec![song("y", "y", 1)]);
+        let gone = queue.items()[20].title.clone();
+        queue.remove(20);
+        queue.set_shuffle(false);
+        let mut expected = before;
+        expected.insert(6, "x".into());
+        expected.push("y".into());
+        expected.retain(|t| *t != gone);
+        assert_eq!(titles(&queue), expected);
+        assert_eq!(queue.current().unwrap().title, "5");
+    }
+
+    #[test]
+    fn shuffled_list_starts_with_the_chosen_song() {
+        let mut queue = mixed();
+        queue.set_shuffle(true);
+        queue.play_from(mixed().items().to_vec(), 2);
+        assert_eq!(queue.index(), Some(0));
+        assert_eq!(queue.current().unwrap().title, "c");
+        assert_eq!(queue.upcoming().len(), 2);
     }
 }

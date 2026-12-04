@@ -1,0 +1,188 @@
+//! Página de temas: los incluidos, los guardados y sus colores.
+
+use eframe::egui::{self, pos2, vec2, Align, Id, Rect, Sense, Slider, Stroke, StrokeKind, Ui};
+
+use super::theme::{body, display, slider_colors, Palette};
+use super::widgets::{describe, paint_icon, text_in, Icon};
+use crate::app::RnrApp;
+use crate::themes::{color_hex, parse_color, Colors, Theme, BUILT_IN};
+
+const CARD: egui::Vec2 = egui::vec2(128.0, 70.0);
+
+impl RnrApp {
+    pub(super) fn draw_themes(&mut self, ui: &mut Ui, p: &Palette) {
+        self.page_title(ui, "Temas", p);
+        egui::ScrollArea::vertical().id_salt("themes").auto_shrink(false).show(ui, |ui| {
+            // Espacio para el borde del tema elegido.
+            ui.add_space(4.0);
+            let mut chosen = None;
+            let mut delete = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
+                for (name, colors) in BUILT_IN {
+                    if card(ui, name, colors, self.colors == colors, p).clicked() {
+                        chosen = Some(colors);
+                    }
+                }
+                for (i, theme) in self.themes.iter().enumerate() {
+                    let active = self.colors == theme.colors;
+                    let response = card(ui, &theme.name, theme.colors, active, p);
+                    let corner = Rect::from_min_size(
+                        response.rect.right_top() + vec2(-28.0, 2.0),
+                        vec2(26.0, 26.0),
+                    );
+                    if response.contains_pointer() {
+                        let id = Id::unique(("delete-theme", i));
+                        let button = ui.interact(corner, id, Sense::click());
+                        ui.painter().circle_filled(corner.center(), 12.0, p.menu);
+                        paint_icon(ui.painter(), corner.center(), Icon::Close, p.ink);
+                        describe(&button, "Borrar tema");
+                        if button.on_hover_text("Borrar tema").clicked() {
+                            delete = Some(i);
+                            continue;
+                        }
+                    }
+                    if response.clicked() {
+                        chosen = Some(theme.colors);
+                    }
+                }
+            });
+            if let Some(i) = delete {
+                let theme = self.themes.remove(i);
+                self.notify(format!("Se borró el tema \"{}\".", theme.name));
+                self.save_config();
+            } else if let Some(colors) = chosen {
+                self.colors = colors;
+            }
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Tus colores").font(display(17.0)).color(p.mark));
+            for (color, name, detail) in [
+                (&mut self.colors.columns, "Columnas", "Biblioteca, cola y barra inferior."),
+                (&mut self.colors.center, "Centro", "Inicio, listas y búsqueda."),
+                (&mut self.colors.text, "Texto", "Letras e iconos."),
+                (&mut self.colors.accent, "Resaltado", "Títulos, controles y lo activo."),
+            ] {
+                color_row(ui, color, name, detail, p);
+            }
+            ui.horizontal(|ui| {
+                slider_colors(ui, p);
+                ui.add(Slider::new(&mut self.colors.blend, 0..=100).suffix("%"));
+                ui.label("Mezcla");
+                ui.colored_label(p.muted, "Funde las columnas con el centro.");
+            });
+            ui.colored_label(p.muted, "Ejemplos: #6495ed, rgb(100, 149, 237), hsl(219, 79%, 66%)");
+            self.draw_save_theme(ui, p);
+            ui.add_space(8.0);
+            if ui.checkbox(&mut self.animate, "Animar con la música").changed() {
+                self.save_config();
+            }
+            ui.add_space(12.0);
+        });
+        // Guardar al soltar, no en cada paso mientras se arrastra.
+        if self.colors != self.saved_colors && !ui.input(|i| i.pointer.any_down()) {
+            self.saved_colors = self.colors;
+            self.save_config();
+        }
+    }
+
+    fn draw_save_theme(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            let field = egui::TextEdit::singleline(&mut self.theme_name)
+                .hint_text("Nombre del tema")
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(226.0);
+            let enter = ui.add(field).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let text = egui::RichText::new("Guardar tema").color(p.on_accent);
+            let save = ui.add(egui::Button::new(text).fill(p.accent)).clicked() || enter;
+            let name = self.theme_name.trim().to_owned();
+            if !save || name.is_empty() {
+                return;
+            }
+            let taken = BUILT_IN.iter().any(|(other, _)| *other == name)
+                || self.themes.iter().any(|theme| theme.name == name);
+            if taken {
+                self.notify(format!("Ya hay un tema llamado \"{name}\"."));
+                return;
+            }
+            self.notify(format!("Se guardó el tema \"{name}\"."));
+            self.themes.push(Theme { name, colors: self.colors });
+            self.theme_name.clear();
+            self.save_config();
+        });
+    }
+}
+
+/// Muestra de un tema: una ventana en miniatura con sus colores.
+fn card(ui: &mut Ui, name: &str, colors: Colors, active: bool, p: &Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(CARD + vec2(0.0, 24.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let sample = Rect::from_min_size(rect.min, CARD);
+    let (center, columns) = (Palette::center(colors), Palette::columns(colors));
+    let painter = ui.painter();
+    painter.rect_filled(sample, 10.0, columns.base);
+    let page = Rect::from_min_max(sample.min + vec2(36.0, 0.0), sample.max - vec2(0.0, 18.0));
+    let mut mesh = egui::Mesh::default();
+    for (corner, color) in [
+        (page.left_top(), center.base),
+        (page.right_top() - vec2(10.0, 0.0), center.base),
+        (page.right_bottom() - vec2(10.0, 0.0), center.far),
+        (page.left_bottom(), center.far),
+    ] {
+        mesh.colored_vertex(corner, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+    for (i, width) in [44.0, 62.0, 52.0].into_iter().enumerate() {
+        let line = Rect::from_min_size(page.min + vec2(8.0, 10.0 + i as f32 * 12.0), vec2(width, 5.0));
+        painter.rect_filled(line, 2.5, if i == 0 { center.mark } else { center.ink });
+    }
+    for i in 0..3 {
+        let line = Rect::from_min_size(sample.min + vec2(8.0, 12.0 + i as f32 * 11.0), vec2(20.0, 4.0));
+        painter.rect_filled(line, 2.0, columns.ink);
+    }
+    painter.circle_filled(pos2(sample.center().x, sample.bottom() - 9.0), 6.0, columns.accent);
+
+    if active || response.hovered() || response.has_focus() {
+        let stroke = Stroke::new(if active { 3.0 } else { 1.5 }, p.mark);
+        painter.rect_stroke(sample, 10.0, stroke, StrokeKind::Outside);
+    }
+    let label = Rect::from_min_max(pos2(rect.left(), sample.bottom() + 4.0), rect.max);
+    text_in(ui, label, name, body(13.0), if active { p.mark } else { p.ink }, Align::Center);
+    describe(&response, name);
+    response
+}
+
+fn color_row(ui: &mut Ui, color: &mut [u8; 3], name: &str, detail: &str, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size = vec2(56.0, 32.0);
+        let swatch = ui.color_edit_button_srgb(color).on_hover_text("Cambiar color");
+        // Una muestra igual al fondo se perdería sin borde.
+        let stroke = Stroke::new(1.5, p.ink);
+        ui.painter().rect_stroke(swatch.rect, 8.0, stroke, StrokeKind::Inside);
+        // Mientras se escribe manda el texto; si no, el color vigente.
+        let id = Id::unique(("color-text", name));
+        let draft = ui.data(|d| d.get_temp::<String>(id));
+        let mut text = draft
+            .filter(|_| ui.memory(|m| m.has_focus(id)))
+            .unwrap_or_else(|| color_hex(*color));
+        let valid = parse_color(&text).is_some();
+        let field = egui::TextEdit::singleline(&mut text)
+            .id(id)
+            .text_color(if valid { p.ink } else { p.danger })
+            .margin(egui::Margin::symmetric(10, 7))
+            .desired_width(160.0);
+        let field = ui.add(field).on_hover_text("HEX, RGB o HSL");
+        if field.changed()
+            && let Some(written) = parse_color(&text)
+        {
+            *color = written;
+        }
+        ui.data_mut(|d| d.insert_temp(id, text));
+        ui.label(name);
+        ui.colored_label(p.muted, detail);
+    });
+}

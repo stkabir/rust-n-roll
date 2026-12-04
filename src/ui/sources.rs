@@ -12,17 +12,17 @@ impl RnrApp {
         egui::ScrollArea::vertical().id_salt("sources").auto_shrink(false).show(ui, |ui| {
             self.draw_folders(ui, p);
             ui.add_space(20.0);
-            ui.label(egui::RichText::new("Spotify").font(display(17.0)));
+            ui.label(egui::RichText::new("Spotify").font(display(17.0)).color(p.mark));
             self.draw_spotify(ui, p);
         });
     }
 
     fn draw_folders(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.label(egui::RichText::new("Carpetas").font(display(17.0)));
+        ui.label(egui::RichText::new("Carpetas").font(display(17.0)).color(p.mark));
         let mut remove = None;
         for (i, folder) in self.music_folders.iter().enumerate() {
             let response = row(ui, folder, "", "", false, p);
-            if row_action(ui, &response, Icon::Close, "Quitar carpeta", p) {
+            if row_action(ui, &response, 22.0, Icon::Close, "Quitar carpeta", p) {
                 remove = Some(i);
             }
         }

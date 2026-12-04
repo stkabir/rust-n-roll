@@ -37,11 +37,6 @@ impl EqShared {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn bump(&self, gains: [f32; 10]) {
-        *self.gains.lock().unwrap() = gains;
-        self.version.fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn gains(&self) -> [f32; 10] {
         *self.gains.lock().unwrap()
     }
@@ -119,6 +114,17 @@ impl Biquad {
         y
     }
 
+    /// Ganancia del filtro a esa frecuencia, en dB.
+    pub fn gain_at(&self, frequency: f32, sample_rate: u32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * frequency / sample_rate as f32;
+        let power = |c0: f32, c1: f32, c2: f32| {
+            let re = c0 + c1 * w.cos() + c2 * (2.0 * w).cos();
+            let im = c1 * w.sin() + c2 * (2.0 * w).sin();
+            re * re + im * im
+        };
+        10.0 * (power(self.b0, self.b1, self.b2) / power(1.0, self.a1, self.a2)).log10()
+    }
+
     pub fn reset(&mut self) {
         self.x1 = 0.0;
         self.x2 = 0.0;
@@ -127,11 +133,15 @@ impl Biquad {
     }
 }
 
+/// Un filtro por banda.
+pub fn filters(gains: &[f32; 10], sample_rate: u32) -> [Biquad; 10] {
+    std::array::from_fn(|i| Biquad::peak(EQ_BANDS[i], 1.1, gains[i], sample_rate))
+}
+
 /// Estado del EQ para una pista: filtros por canal, recalculados solo cuando
 /// cambia la versión compartida.
 pub struct EqStage {
     rate: u32,
-    channels: usize,
     filters: Vec<[Biquad; 10]>,
     version: u64,
 }
@@ -140,7 +150,6 @@ impl EqStage {
     pub fn new(rate: u32, channels: usize) -> Self {
         Self {
             rate,
-            channels,
             filters: vec![[Biquad::identity(); 10]; channels],
             version: 0,
         }
@@ -152,12 +161,7 @@ impl EqStage {
             return;
         }
         self.version = version;
-        let gains = shared.gains();
-        for ch in 0..self.channels {
-            for (b, f0) in EQ_BANDS.iter().enumerate() {
-                self.filters[ch][b] = Biquad::peak(*f0, 1.1, gains[b], self.rate);
-            }
-        }
+        self.filters.fill(filters(&shared.gains(), self.rate));
     }
 
     pub fn apply(&mut self, frame: &mut [f32]) {
@@ -181,6 +185,8 @@ impl EqStage {
     }
 }
 
+pub const PRESETS: [&str; 5] = ["Plano", "Bajos", "Agudos", "Rock", "Vocal"];
+
 /// Presets rápidos del EQ.
 pub fn preset_gains(name: &str) -> [f32; 10] {
     match name {
@@ -189,5 +195,20 @@ pub fn preset_gains(name: &str) -> [f32; 10] {
         "Rock" => [6.0, 5.0, 3.0, 1.0, -1.0, -1.0, 1.0, 3.0, 5.0, 6.0],
         "Vocal" => [-3.0, -2.0, 0.0, 3.0, 5.0, 5.0, 3.0, 0.0, -2.0, -3.0],
         _ => [0.0; 10],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curve_matches_the_gain_of_its_band() {
+        let mut gains = [0.0; 10];
+        gains[5] = 6.0;
+        let filters = filters(&gains, 48_000);
+        let at = |frequency| filters.iter().map(|f| f.gain_at(frequency, 48_000)).sum::<f32>();
+        assert!((at(1000.0) - 6.0).abs() < 0.1);
+        assert!(at(31.5).abs() < 0.1);
     }
 }

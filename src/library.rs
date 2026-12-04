@@ -4,7 +4,7 @@
 //! la UI mientras el hilo de escaneo escribe con su propia conexión. El
 //! escaneo es incremental: si mtime+size no cambiaron, no se leen tags.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -26,6 +26,10 @@ pub fn is_audio_file(path: &Path) -> bool {
             .extension()
             .is_some_and(|e| AUDIO_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
+
+/// Canciones que se guardan juntas. Las etiquetas se leen antes, para no
+/// bloquear el índice mientras tanto.
+const BATCH: usize = 100;
 
 /// Eventos del hilo de escaneo hacia la UI.
 #[derive(Clone, Debug)]
@@ -59,6 +63,7 @@ impl Library {
                 sample_rate INTEGER,
                 bitrate INTEGER
             );
+            DROP TABLE IF EXISTS genres;
             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album, artist);
             ",
         )?;
@@ -80,46 +85,43 @@ impl Library {
         out
     }
 
-    fn upsert(
-        &self,
-        path: &str,
-        mtime: i64,
-        size: i64,
-        title: &str,
-        artist: &str,
-        album: &str,
-        track: Option<u32>,
-        duration: f32,
-        sample_rate: Option<u32>,
-        bitrate: Option<u32>,
-    ) -> anyhow::Result<()> {
+    /// Guarda las canciones leídas y vacía la lista.
+    fn save(&self, tracks: &mut Vec<ScannedTrack>) -> anyhow::Result<()> {
+        let transaction = self.conn.unchecked_transaction()?;
+        for track in tracks.drain(..) {
+            self.upsert(&track)?;
+        }
+        Ok(transaction.commit()?)
+    }
+
+    fn upsert(&self, t: &ScannedTrack) -> anyhow::Result<()> {
         self.conn.execute(
             "INSERT INTO tracks(path, mtime, size, title, artist, album, track, duration, sample_rate, bitrate)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(path) DO UPDATE SET
                 mtime=?2, size=?3, title=?4, artist=?5, album=?6, track=?7,
                 duration=?8, sample_rate=?9, bitrate=?10",
-            rusqlite::params![path, mtime, size, title, artist, album, track, duration, sample_rate, bitrate],
+            rusqlite::params![
+                t.path, t.mtime, t.size, t.title, t.artist, t.album, t.track, t.duration,
+                t.sample_rate, t.bitrate
+            ],
         )?;
         Ok(())
     }
 
-    /// Quita del índice todo lo que no esté en la lista de archivos vivos.
-    fn prune_not_in(&self, keep: &std::collections::HashSet<String>) -> usize {
+    /// Quita del índice los archivos que ya no están. Conserva los de carpetas
+    /// que no se pudieron leer, como las de un disco desconectado.
+    fn prune(&self, keep: &HashSet<String>, unreadable: &[PathBuf]) -> anyhow::Result<usize> {
+        let transaction = self.conn.unchecked_transaction()?;
         let mut removed = 0;
-        if let Ok(mut stmt) = self.conn.prepare("SELECT path FROM tracks") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for path in rows.flatten().collect::<Vec<_>>() {
-                    if !keep.contains(&path) {
-                        removed += self
-                            .conn
-                            .execute("DELETE FROM tracks WHERE path = ?1", [&path])
-                            .unwrap_or(0);
-                    }
-                }
+        for path in self.existing_entries().into_keys() {
+            let unknown = unreadable.iter().any(|dir| Path::new(&path).starts_with(dir));
+            if !keep.contains(&path) && !unknown {
+                removed += self.conn.execute("DELETE FROM tracks WHERE path = ?1", [&path])?;
             }
         }
-        removed
+        transaction.commit()?;
+        Ok(removed)
     }
 
     /// Todas las canciones indexadas.
@@ -142,6 +144,7 @@ impl Library {
                 id: path,
                 title: r.get(1)?,
                 album_artist: artist.clone(),
+                artists: if artist == UNKNOWN { Vec::new() } else { vec![artist.clone()] },
                 artist,
                 album: r.get(3)?,
                 track: r.get(4)?,
@@ -220,21 +223,27 @@ fn read_tags(path: &Path) -> anyhow::Result<ScannedTrack> {
     Ok(row)
 }
 
-fn walk(dir: &Path, files: &mut Vec<PathBuf>, depth: u32) {
+/// Junta los archivos de audio, y las carpetas que no pudo leer.
+fn walk(dir: &Path, files: &mut Vec<PathBuf>, unreadable: &mut Vec<PathBuf>, depth: u32) {
     if depth > 8 {
         return;
     }
     let Ok(read) = fs::read_dir(dir) else {
+        unreadable.push(dir.to_path_buf());
         return;
     };
-    for entry in read.flatten() {
+    for entry in read {
+        let Ok(entry) = entry else {
+            unreadable.push(dir.to_path_buf());
+            return;
+        };
         let path = entry.path();
         let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         if path.is_dir() {
             if name.starts_with('.') || name == "target" || name == "node_modules" {
                 continue;
             }
-            walk(&path, files, depth + 1);
+            walk(&path, files, unreadable, depth + 1);
         } else if is_audio_file(&path) {
             files.push(path);
         }
@@ -269,15 +278,16 @@ fn run_scan(
 ) -> anyhow::Result<(usize, usize)> {
     let lib = Library::open(db_path)?;
 
-    let mut files = Vec::new();
+    let (mut files, mut unreadable) = (Vec::new(), Vec::new());
     for folder in folders {
-        walk(Path::new(folder), &mut files, 0);
+        walk(folder, &mut files, &mut unreadable, 0);
     }
     let total = files.len();
     log::info!("Escaneo: {total} archivos de audio en {} carpetas", folders.len());
 
     let existing = lib.existing_entries();
-    let mut keep = std::collections::HashSet::with_capacity(total);
+    let mut keep = HashSet::with_capacity(total);
+    let mut batch = Vec::new();
     let mut added = 0usize;
 
     for (i, path) in files.iter().enumerate() {
@@ -301,19 +311,11 @@ fn run_scan(
 
         match read_tags(path) {
             Ok(row) => {
-                lib.upsert(
-                    &row.path,
-                    row.mtime,
-                    row.size,
-                    &row.title,
-                    &row.artist,
-                    &row.album,
-                    row.track,
-                    row.duration,
-                    row.sample_rate,
-                    row.bitrate,
-                )?;
+                batch.push(row);
                 added += 1;
+                if batch.len() >= BATCH {
+                    lib.save(&mut batch)?;
+                }
             }
             Err(err) => log::warn!("Tags de {}: {err:#}", path.display()),
         }
@@ -323,6 +325,42 @@ fn run_scan(
         }
     }
 
-    let removed = lib.prune_not_in(&keep);
+    lib.save(&mut batch)?;
+    // Si ya empezó otro escaneo, este no conoce las carpetas nuevas.
+    if tx.send(ScanEvent::Progress(total, total)).is_err() {
+        return Ok((added, 0));
+    }
+    let removed = lib.prune(&keep, &unreadable)?;
     Ok((added, removed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_folders_keep_their_songs() {
+        let dir = std::env::temp_dir().join(format!("rnr-scan-{}", std::process::id()));
+        let (music, usb) = (dir.join("musica"), dir.join("usb"));
+        for folder in [&music, &usb] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("a.mp3"), b"").unwrap();
+        }
+        let db = dir.join("library.db");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let folders = [music.clone(), usb.clone()];
+        assert_eq!(run_scan(&folders, &db, &tx).unwrap(), (2, 0));
+
+        // Uno se borró de verdad; el otro está en un disco que ya no responde.
+        fs::remove_file(music.join("a.mp3")).unwrap();
+        fs::remove_dir_all(&usb).unwrap();
+        assert_eq!(run_scan(&folders, &db, &tx).unwrap(), (0, 1));
+        let library = Library::open(&db).unwrap();
+        let songs = library.songs();
+        assert_eq!(songs.len(), 1);
+        assert!(Path::new(&songs[0].id).starts_with(&usb));
+
+        drop(library);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

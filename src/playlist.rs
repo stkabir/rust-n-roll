@@ -4,26 +4,20 @@ use std::fmt::Write;
 use std::io;
 use std::path::Path;
 
+use crate::config::write_file;
 use crate::song::Song;
 
 /// Guarda una lista UTF-8 en M3U extendido. Los datos de cada canción van en
 /// directivas que otros reproductores ignoran o también entienden.
 pub fn save(path: &Path, songs: &[Song]) -> io::Result<()> {
-    std::fs::write(path, to_text(songs))
+    write_file(path, to_text(songs).as_bytes())
 }
 
-/// Carga una lista. Omite los archivos que ya no existen.
+/// Carga una lista. Conserva los archivos que no encuentra: su disco puede estar
+/// desconectado, y al guardarla de nuevo se perderían.
 pub fn load(path: &Path) -> io::Result<Vec<Song>> {
     let text = std::fs::read_to_string(path)?;
-    let mut songs = from_text(&text, path.parent().unwrap_or(Path::new(".")));
-    songs.retain(|song| {
-        let exists = song.exists();
-        if !exists {
-            log::warn!("Lista {}: no existe {}", path.display(), song.id);
-        }
-        exists
-    });
-    Ok(songs)
+    Ok(from_text(&text, path.parent().unwrap_or(Path::new("."))))
 }
 
 fn to_text(songs: &[Song]) -> String {
@@ -100,6 +94,15 @@ mod tests {
         }
         assert_eq!(loaded[0].id, remote.id);
         assert_eq!(loaded[0].art, remote.art);
+    }
+
+    #[test]
+    fn missing_files_stay_in_the_list() {
+        let path = std::env::temp_dir().join(format!("rnr-list-{}.m3u8", std::process::id()));
+        save(&path, &[song("C:/no-existe/uno.mp3", "Uno", 1)]).unwrap();
+        let songs = load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(songs.len(), 1);
     }
 
     #[test]

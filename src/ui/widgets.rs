@@ -1,11 +1,11 @@
 //! Piezas compartidas por las vistas: iconos dibujados, botón de play y filas.
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    self, pos2, vec2, Align, Color32, FontId, Id, Painter, Popup, Pos2, Rect, Response, Sense, Shape, Stroke,
     Ui, WidgetInfo, Role,
 };
 
-use super::theme::{body, Palette};
+use super::theme::{body, visuals, Palette};
 
 pub const ROW_HEIGHT: f32 = 38.0;
 
@@ -24,14 +24,38 @@ pub enum Icon {
     Close,
     Back,
     Wave,
-    Albums,
-    List,
+    Home,
+    Search,
+    Library,
+    Person,
+    Heart,
+    HeartFull,
+    RepeatOne,
+    Queue,
+    Lyrics,
+    Devices,
+    Expand,
+    Shrink,
+    Fullscreen,
     Scenes,
+    Up,
+    Down,
+    Pin,
+    Sidebar,
+    Minimize,
+    Maximize,
+    Restore,
+    Palette,
+    Equalizer,
 }
 
 pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
-    let stroke = Stroke::new(1.5, color);
-    let at = |x: f32, y: f32| c + vec2(x, y);
+    paint_icon_scaled(painter, c, icon, color, 1.0);
+}
+
+pub fn paint_icon_scaled(painter: &Painter, c: Pos2, icon: Icon, color: Color32, scale: f32) {
+    let stroke = Stroke::new(1.5 * scale, color);
+    let at = |x: f32, y: f32| c + scale * vec2(x, y);
     let line = |points: &[(f32, f32)]| {
         painter.add(Shape::line(
             points.iter().map(|(x, y)| at(*x, *y)).collect(),
@@ -76,11 +100,14 @@ pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
             line(&[(5.0, -7.0), (7.5, -4.5), (5.0, -2.0)]);
             line(&[(5.0, 2.0), (7.5, 4.5), (5.0, 7.0)]);
         }
-        Icon::Repeat => {
+        Icon::Repeat | Icon::RepeatOne => {
             line(&[(-7.5, 0.0), (-7.5, -4.5), (7.0, -4.5)]);
             line(&[(4.5, -7.0), (7.0, -4.5), (4.5, -2.0)]);
             line(&[(7.5, 0.0), (7.5, 4.5), (-7.0, 4.5)]);
             line(&[(-4.5, 2.0), (-7.0, 4.5), (-4.5, 7.0)]);
+            if icon == Icon::RepeatOne {
+                line(&[(-1.5, -1.0), (0.5, -2.2), (0.5, 2.6)]);
+            }
         }
         Icon::Volume | Icon::Muted => {
             solid(&[(-8.0, -3.0), (-4.5, -3.0), (-4.5, 3.0), (-8.0, 3.0)]);
@@ -112,28 +139,169 @@ pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
                 line(&[(x, -h), (x, h)]);
             }
         }
-        Icon::Albums => {
-            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
-                painter.rect_stroke(
-                    Rect::from_center_size(at(x, y), vec2(5.5, 5.5)),
-                    1.0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
+        Icon::Home => {
+            line(&[(-8.0, -0.5), (0.0, -8.0), (8.0, -0.5)]);
+            line(&[(-6.0, -2.0), (-6.0, 7.5), (6.0, 7.5), (6.0, -2.0)]);
+            line(&[(-2.0, 7.5), (-2.0, 2.0), (2.0, 2.0), (2.0, 7.5)]);
         }
-        Icon::List => {
-            for y in [-5.0, 0.0, 5.0] {
-                painter.circle_filled(at(-7.0, y), 1.3, color);
-                line(&[(-3.5, y), (8.0, y)]);
+        Icon::Search => {
+            painter.circle_stroke(at(-1.5, -1.5), 5.8, stroke);
+            line(&[(2.8, 2.8), (7.5, 7.5)]);
+        }
+        Icon::Library => {
+            line(&[(-7.0, -7.0), (-7.0, 7.0)]);
+            line(&[(-2.5, -7.0), (-2.5, 7.0)]);
+            line(&[(1.5, -6.5), (6.5, 7.0)]);
+        }
+        Icon::Person => {
+            painter.circle_stroke(at(0.0, -3.5), 3.6, stroke);
+            arc(0.0, 8.0, 6.8, 190.0, 350.0);
+        }
+        Icon::Heart | Icon::HeartFull => {
+            let points: Vec<Pos2> = (0..48)
+                .map(|i| {
+                    let t = i as f32 / 48.0 * std::f32::consts::TAU;
+                    let x = 16.0 * t.sin().powi(3);
+                    let y = 13.0 * t.cos()
+                        - 5.0 * (2.0 * t).cos()
+                        - 2.0 * (3.0 * t).cos()
+                        - (4.0 * t).cos();
+                    at(x * 0.5, -y * 0.5)
+                })
+                .collect();
+            if icon == Icon::HeartFull {
+                // Abanico desde el centro: la figura no es convexa.
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(c, color);
+                for point in &points {
+                    mesh.colored_vertex(*point, color);
+                }
+                for i in 0..48 {
+                    mesh.add_triangle(0, i + 1, (i + 1) % 48 + 1);
+                }
+                painter.add(mesh);
             }
+            painter.add(Shape::closed_line(points, stroke));
+        }
+        Icon::Queue => {
+            line(&[(-8.0, -5.5), (8.0, -5.5)]);
+            line(&[(-8.0, 0.0), (0.0, 0.0)]);
+            line(&[(-8.0, 5.5), (0.0, 5.5)]);
+            solid(&[(3.5, -1.0), (8.5, 2.75), (3.5, 6.5)]);
+        }
+        Icon::Lyrics => {
+            let capsule = Rect::from_center_size(at(0.0, -3.0), vec2(6.0, 10.0));
+            painter.rect_stroke(capsule, 3.0, stroke, egui::StrokeKind::Middle);
+            arc(0.0, -1.5, 6.2, 0.0, 180.0);
+            line(&[(0.0, 4.7), (0.0, 8.0)]);
+            line(&[(-3.0, 8.0), (3.0, 8.0)]);
+        }
+        Icon::Devices => {
+            let screen = Rect::from_center_size(at(-2.0, -1.5), vec2(13.0, 9.5));
+            painter.rect_stroke(screen, 1.5, stroke, egui::StrokeKind::Middle);
+            line(&[(-6.0, 6.5), (1.0, 6.5)]);
+            let phone = Rect::from_center_size(at(6.5, 2.0), vec2(5.5, 10.0));
+            painter.rect_filled(phone, 1.5, color);
+        }
+        Icon::Expand => {
+            line(&[(1.5, -7.0), (7.0, -7.0), (7.0, -1.5)]);
+            line(&[(7.0, -7.0), (1.5, -1.5)]);
+            line(&[(-1.5, 7.0), (-7.0, 7.0), (-7.0, 1.5)]);
+            line(&[(-7.0, 7.0), (-1.5, 1.5)]);
+        }
+        Icon::Shrink => {
+            line(&[(1.5, -6.5), (1.5, -1.5), (6.5, -1.5)]);
+            line(&[(1.5, -1.5), (7.0, -7.0)]);
+            line(&[(-1.5, 6.5), (-1.5, 1.5), (-6.5, 1.5)]);
+            line(&[(-1.5, 1.5), (-7.0, 7.0)]);
         }
         Icon::Scenes => {
             // Pantalla con una onda.
-            let screen = Rect::from_center_size(c, vec2(18.0, 14.0));
-            painter.rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Middle);
+            let screen = Rect::from_center_size(c, scale * vec2(18.0, 14.0));
+            painter.rect_stroke(screen, 2.0 * scale, stroke, egui::StrokeKind::Middle);
             line(&[(-6.0, 0.5), (-3.0, 0.5), (-1.0, -3.5), (1.5, 3.5), (3.5, 0.5), (6.0, 0.5)]);
         }
+        Icon::Up => line(&[(-5.5, 2.5), (0.0, -3.0), (5.5, 2.5)]),
+        Icon::Down => line(&[(-5.5, -2.5), (0.0, 3.0), (5.5, -2.5)]),
+        Icon::Pin => {
+            line(&[(-3.5, -7.0), (3.5, -7.0)]);
+            line(&[(-2.5, -7.0), (-2.5, -1.5), (-5.0, 1.5), (5.0, 1.5), (2.5, -1.5), (2.5, -7.0)]);
+            line(&[(0.0, 1.5), (0.0, 7.5)]);
+        }
+        Icon::Sidebar => {
+            let window = Rect::from_center_size(c, scale * vec2(16.0, 13.0));
+            painter.rect_stroke(window, 2.0 * scale, stroke, egui::StrokeKind::Middle);
+            line(&[(-2.5, -6.5), (-2.5, 6.5)]);
+        }
+        Icon::Minimize => line(&[(-5.5, 0.0), (5.5, 0.0)]),
+        Icon::Maximize => {
+            let window = Rect::from_center_size(c, scale * vec2(10.5, 10.5));
+            painter.rect_stroke(window, 2.0 * scale, stroke, egui::StrokeKind::Middle);
+        }
+        Icon::Restore => {
+            let front = Rect::from_center_size(at(-1.5, 1.5), scale * vec2(8.5, 8.5));
+            painter.rect_stroke(front, 2.0 * scale, stroke, egui::StrokeKind::Middle);
+            line(&[(-2.5, -5.5), (4.5, -5.5), (5.5, -4.5), (5.5, 2.5)]);
+        }
+        Icon::Palette => {
+            // Paleta de pintor: un círculo con una muesca abajo a la derecha.
+            arc(0.0, 0.0, 8.0, 90.0, 235.0);
+            arc(0.0, 0.0, 8.0, 235.0, 380.0);
+            line(&[(7.5, 2.7), (6.0, 4.2), (2.4, 4.0), (1.2, 5.4), (1.4, 7.0), (0.0, 8.0)]);
+            for (x, y) in [(-4.3, 0.8), (-2.4, -3.7), (2.4, -3.9)] {
+                painter.circle_filled(at(x, y), 1.4 * scale, color);
+            }
+        }
+        Icon::Equalizer => {
+            for (x, y) in [(-6.0, 2.5), (0.0, -3.5), (6.0, 0.5)] {
+                line(&[(x, -7.5), (x, 7.5)]);
+                painter.circle_filled(at(x, y), 2.8 * scale, color);
+            }
+        }
+        Icon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                line(&[(2.5 * x, 7.0 * y), (7.0 * x, 7.0 * y), (7.0 * x, 2.5 * y)]);
+            }
+        }
+    }
+}
+
+/// Lo que la música le hace a la interfaz en este cuadro.
+#[derive(Clone, Copy, Default)]
+pub struct Live {
+    /// Altura de las barras de la canción que suena, de 0 a 1.
+    bars: Option<[f32; 5]>,
+    /// Fuerza del último golpe, de 0 a 1.
+    pub pulse: f32,
+}
+
+impl Live {
+    pub fn new(bands: &[f32], beat: f32) -> Self {
+        // Los agudos casi no se mueven: las barras usan los graves y medios.
+        let width = (bands.len() / 6).max(1);
+        let mut groups = bands.chunks(width).map(|g| g.iter().copied().fold(0.0, f32::max));
+        let bars = std::array::from_fn(|_| groups.next().unwrap_or(0.0));
+        Self { bars: Some(bars), pulse: beat.clamp(0.0, 1.0) }
+    }
+
+    pub fn set(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("live"), self));
+    }
+
+    pub fn get(ctx: &egui::Context) -> Self {
+        ctx.data(|d| d.get_temp(Id::unique("live"))).unwrap_or_default()
+    }
+}
+
+/// Marca de la canción que suena: barras que siguen el sonido.
+pub fn paint_playing(ui: &Ui, c: Pos2, color: Color32) {
+    let Some(bars) = Live::get(ui.ctx()).bars else {
+        return paint_icon(ui.painter(), c, Icon::Wave, color);
+    };
+    for (i, level) in bars.into_iter().enumerate() {
+        let size = vec2(2.5, 4.0 + 18.0 * level);
+        let bar = Rect::from_center_size(c + vec2((i as f32 - 2.0) * 4.5, 0.0), size);
+        ui.painter().rect_filled(bar, 1.2, color);
     }
 }
 
@@ -165,11 +333,16 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, active: bool, p: &Palet
 }
 
 /// Botón de play, liso y con el acento.
-pub fn play_button(ui: &mut Ui, playing: bool, loading: bool, p: &Palette) -> Response {
+pub fn play_button(ui: &mut Ui, playing: bool, loading: bool, label: &str, p: &Palette) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
     let painter = ui.painter();
     let c = rect.center();
     let grow = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.12);
+    if playing {
+        // Halo que late con la música.
+        let pulse = Live::get(ui.ctx()).pulse;
+        painter.circle_filled(c, 21.0 + 8.0 * pulse, p.accent.gamma_multiply(0.4 * pulse));
+    }
     painter.circle_filled(c, 20.0 + grow, p.accent);
     if loading {
         // Arco que gira mientras carga la canción.
@@ -184,9 +357,8 @@ pub fn play_button(ui: &mut Ui, playing: bool, loading: bool, p: &Palette) -> Re
     if response.has_focus() {
         painter.circle_stroke(c, 21.5, Stroke::new(1.5, p.ink));
     }
-    let label = if playing { "Pausar" } else { "Reproducir" };
     describe(&response, label);
-    response.on_hover_text(format!("{label} (espacio)"))
+    response.on_hover_text(label)
 }
 
 /// Barra fina para posición y volumen. El control aparece al señalarla.
@@ -207,8 +379,8 @@ pub fn bar(
     let active = response.hovered() || response.dragged();
     let t = ui.ctx().animate_bool_with_time(response.id, active, 0.12);
     let x = rect.left() + rect.width() * (*value / max);
-    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 3.0 + t));
-    ui.painter().rect_filled(track, 2.0, p.line);
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0 + t));
+    ui.painter().rect_filled(track, 2.0, p.track);
     ui.painter().rect_filled(track.with_max_x(x), 2.0, p.accent);
     if t > 0.0 {
         ui.painter().circle_filled(pos2(x, rect.center().y), 6.0 * t, p.ink);
@@ -218,19 +390,21 @@ pub fn bar(
     response
 }
 
-/// Pestaña de texto con una línea bajo la activa.
-pub fn tab(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
-    let width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), body(14.5), p.ink)
-        .size()
-        .x;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-    let color = if selected || response.hovered() || response.has_focus() { p.ink } else { p.muted };
-    text_in(ui, rect.expand2(vec2(2.0, 0.0)), label, body(14.5), color, Align::Center);
-    let t = ui.ctx().animate_bool_with_time(response.id, selected, 0.15);
-    let line = Rect::from_center_size(rect.center_bottom(), vec2(width * t, 2.0));
-    ui.painter().rect_filled(line, 1.0, p.mark);
+/// Filtro en forma de píldora; la elegida va en amarillo.
+pub fn chip(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), body(13.0), p.ink);
+    let size = vec2(galley.size().x + 24.0, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, color) = match (selected, response.hovered()) {
+        (true, _) => (p.accent, p.on_accent),
+        (false, true) => (p.line, p.ink),
+        (false, false) => (p.raised, p.ink),
+    };
+    ui.painter().rect_filled(rect, 15.0, fill);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 15.0, Stroke::new(1.5, p.ink), egui::StrokeKind::Inside);
+    }
+    text_in(ui, rect, label, body(13.0), color, Align::Center);
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
     response.clicked()
 }
@@ -293,14 +467,21 @@ pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: 
     response
 }
 
-/// Acción secundaria de una fila, visible al señalarla.
-pub fn row_action(ui: &Ui, row: &Response, icon: Icon, label: &str, p: &Palette) -> bool {
+/// Acción secundaria de una fila, visible al señalarla, a `inset` de su borde.
+pub fn row_action(
+    ui: &Ui,
+    row: &Response,
+    inset: f32,
+    icon: Icon,
+    label: &str,
+    p: &Palette,
+) -> bool {
     if !row.contains_pointer() {
         return false;
     }
-    let center = row.rect.right_center() - vec2(82.0, 0.0);
+    let center = row.rect.right_center() - vec2(inset, 0.0);
     let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
-    let response = ui.interact(rect, row.id.with("action"), Sense::click());
+    let response = ui.interact(rect, row.id.with(label), Sense::click());
     // Tapa el texto que quede debajo.
     ui.painter().rect_filled(rect, 6.0, p.raised);
     paint_icon_button(ui, &response, icon, response.hovered(), p);
@@ -327,6 +508,73 @@ pub fn scroll_rows(
                 }
             });
     });
+}
+
+/// Aire entre el borde de un menú y sus opciones. El redondeo de las opciones
+/// es el del menú menos este margen, para que las curvas sean paralelas.
+const MENU_MARGIN: u8 = 6;
+const MENU_RADIUS: u8 = 12;
+const ITEM_RADIUS: u8 = MENU_RADIUS - MENU_MARGIN;
+/// Sangría del texto de las opciones.
+const ITEM_INDENT: f32 = 10.0;
+
+/// Muestra un menú con el estilo de la app. `width` es el ancho de las opciones.
+pub fn menu(popup: Popup, width: f32, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    let frame = egui::Frame::new()
+        .fill(p.menu)
+        .stroke(Stroke::new(1.0, p.line))
+        .corner_radius(MENU_RADIUS)
+        .inner_margin(MENU_MARGIN as i8)
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: p.track.gamma_multiply(0.35),
+        });
+    popup.frame(frame).show(|ui| {
+        ui.set_width(width);
+        // El menú usa los colores de la zona que lo abrió.
+        *ui.visuals_mut() = visuals(p);
+        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            state.corner_radius = ITEM_RADIUS.into();
+        }
+        add(ui);
+    });
+}
+
+/// Opción de un menú. La elegida lleva el color de lo activo y una marca.
+pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, ITEM_RADIUS, p.raised);
+    }
+    let color = if selected { p.mark } else { p.ink };
+    let mut text = rect.shrink2(vec2(ITEM_INDENT, 0.0));
+    if selected {
+        let c = text.right_center() - vec2(6.0, 0.0);
+        let check = vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)];
+        ui.painter().add(Shape::line(check, Stroke::new(1.8, color)));
+        text.max.x -= 20.0;
+    }
+    text_in(ui, text, label, body(13.5), color, Align::Min);
+    describe(&response, label);
+    response.clicked()
+}
+
+pub fn menu_line(ui: &mut Ui, p: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
+    let line = rect.shrink2(vec2(ITEM_INDENT, 0.0));
+    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, p.line));
+}
+
+/// Texto informativo de un menú, alineado con las opciones.
+pub fn menu_note(ui: &mut Ui, text: &str, p: &Palette) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(ITEM_INDENT as i8, 6))
+        .show(ui, |ui| ui.add(egui::Label::new(egui::RichText::new(text).color(p.muted)).wrap()));
 }
 
 /// Mensaje centrado para vistas vacías.

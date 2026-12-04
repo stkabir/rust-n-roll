@@ -2,16 +2,20 @@
 
 mod app;
 mod art;
+mod avatar;
 mod config;
 mod engine;
 mod eq;
 mod library;
+mod lyrics;
 mod playlist;
 mod presets;
 mod queue;
 mod smtc;
 mod song;
 mod spotify;
+mod taskbar;
+mod themes;
 mod ui;
 
 use eframe::egui;
@@ -35,10 +39,11 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Rust'n'Roll")
         .with_inner_size([
-            cfg.window.width.unwrap_or(1024.0).max(480.0),
-            cfg.window.height.unwrap_or(640.0).max(480.0),
+            cfg.window.width.unwrap_or(1280.0).max(480.0),
+            cfg.window.height.unwrap_or(760.0).max(480.0),
         ])
         .with_min_inner_size([480.0, 480.0])
+        .with_decorations(false)
         .with_taskbar(true);
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),

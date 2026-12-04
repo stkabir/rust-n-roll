@@ -1,0 +1,389 @@
+//! Columna izquierda: navegación, biblioteca y cuenta.
+
+use eframe::egui::{
+    self, vec2, Align, Color32, Layout, Popup, PopupCloseBehavior, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
+};
+
+use super::songs::{media_row, paint_cover, HEIGHT};
+use super::theme::{body, display, Palette};
+use super::transport::tools_fit;
+use super::widgets::{
+    chip, describe, empty, icon_button, menu, menu_item, menu_line, menu_note, paint_icon, row_action, scroll_rows,
+    text_in, Icon,
+};
+use crate::app::{song_count, Page, PlaylistSource, RnrApp, Tab};
+use crate::avatar::Source;
+use crate::spotify::LibraryStatus;
+
+const ACCOUNT_HEIGHT: f32 = 52.0;
+
+impl RnrApp {
+    /// `rail`: solo iconos, cuando no cabe la columna completa.
+    pub(super) fn draw_sidebar(&mut self, ui: &mut Ui, rail: bool, p: &Palette) {
+        let full = ui.available_rect_before_wrap();
+        let (top, bottom) = full.split_top_bottom_at_y(full.bottom() - ACCOUNT_HEIGHT);
+        let mut account = ui.new_child(UiBuilder::new().max_rect(bottom));
+        self.draw_account(&mut account, rail, p);
+
+        let layout = Layout::top_down(if rail { Align::Center } else { Align::Min });
+        ui.scope_builder(UiBuilder::new().max_rect(top).layout(layout), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(top));
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if nav(ui, Icon::Home, "Inicio", self.page == Page::Home, rail, p) {
+                self.page = Page::Home;
+                self.show_content();
+            }
+            if nav(ui, Icon::Search, "Buscar", self.page == Page::Search, rail, p) {
+                self.open_search();
+            }
+            let row = ui.available_rect_before_wrap();
+            if nav(ui, Icon::Library, "Biblioteca", self.page == Page::Songs, rail, p) {
+                self.show_tracks(Page::Songs);
+            }
+            if rail {
+                return;
+            }
+            // Va encima de la fila, para recibir sus propios clics.
+            let place = Rect::from_min_size(row.right_top() + vec2(-38.0, 4.0), vec2(32.0, 32.0));
+            let mut corner = ui.new_child(UiBuilder::new().max_rect(place));
+            self.draw_add_button(&mut corner, p);
+            ui.add_space(8.0);
+            self.draw_library(ui, p);
+        });
+    }
+
+    fn draw_add_button(&mut self, ui: &mut Ui, p: &Palette) {
+        let add = icon_button(ui, Icon::Plus, "Agregar música", false, p);
+        menu(Popup::menu(&add), 210.0, p, |ui| {
+            if menu_item(ui, "Abrir archivos… (Ctrl+O)", false, p) {
+                self.open_file();
+            }
+            if menu_item(ui, "Agregar carpeta…", false, p) {
+                self.add_music_folder();
+            }
+            if menu_item(ui, "Importar lista…", false, p) {
+                self.import_playlist();
+            }
+        });
+    }
+
+    fn draw_library(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (tab, label) in [
+                (Tab::Playlists, "Listas"),
+                (Tab::Albums, "Álbumes"),
+                (Tab::Artists, "Artistas"),
+                (Tab::Folders, "Carpetas"),
+            ] {
+                if chip(ui, label, self.tab == tab, p) {
+                    self.tab = tab;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        match self.tab {
+            Tab::Playlists => self.draw_playlists(ui, p),
+            Tab::Albums => self.draw_groups(ui, "Álbum", p),
+            Tab::Artists => self.draw_groups(ui, "Artista", p),
+            Tab::Folders => self.draw_groups(ui, "Carpeta", p),
+        }
+    }
+
+    fn draw_playlists(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut open = None;
+        let mut delete = None;
+        let mut all = false;
+        let current = match (self.page, &self.opened) {
+            (Page::Opened, Some(opened)) => opened.title.clone(),
+            _ => String::new(),
+        };
+        let pinned: Vec<bool> =
+            self.playlists.iter().map(|list| self.is_pinned(&list.source)).collect();
+        let mut pin = None;
+        let (playlists, art) = (&self.playlists, &mut self.art);
+        let count = song_count(self.songs.len());
+        let on_songs = self.page == Page::Songs;
+        scroll_rows(ui, "playlists", HEIGHT, playlists.len() + 1, |ui, i| {
+            let Some(i) = i.checked_sub(1) else {
+                let title = "Todas tus canciones";
+                let sense = Sense::click();
+                all = media_row(ui, None, title, &count, "", on_songs, sense, art, p).clicked();
+                return;
+            };
+            let playlist = &playlists[i];
+            let detail = match &playlist.source {
+                PlaylistSource::Liked | PlaylistSource::Spotify(_) => "Spotify",
+                PlaylistSource::File(_) => "En este equipo",
+            };
+            let key = playlist.art.as_deref();
+            let active = playlist.name == current;
+            let sense = Sense::click();
+            let response = media_row(ui, key, &playlist.name, detail, "", active, sense, art, p);
+            let label = if pinned[i] { "Dejar de fijar" } else { "Fijar" };
+            if row_action(ui, &response, 22.0, Icon::Pin, label, p) {
+                pin = Some(playlist.source.clone());
+            } else if let PlaylistSource::File(path) = &playlist.source
+                && row_action(ui, &response, 52.0, Icon::Close, "Borrar lista", p)
+            {
+                delete = Some((playlist.name.clone(), path.clone()));
+            } else if response.clicked() {
+                open = Some(playlist.clone());
+            }
+            if pinned[i] && !response.contains_pointer() {
+                let center = response.rect.right_center() - vec2(22.0, 0.0);
+                paint_icon(ui.painter(), center, Icon::Pin, p.mark);
+            }
+        });
+        if let Some(source) = pin {
+            self.toggle_pin(&source);
+        }
+        if all {
+            self.show_tracks(Page::Songs);
+        }
+        if let Some((name, path)) = delete {
+            self.delete_playlist(&name, &path);
+        }
+        if let Some(playlist) = open {
+            self.open_playlist(&playlist);
+        }
+    }
+
+    fn draw_groups(&mut self, ui: &mut Ui, kind: &'static str, p: &Palette) {
+        let groups = match kind {
+            "Artista" => &self.artists,
+            "Carpeta" => &self.folders,
+            _ => &self.albums,
+        };
+        if groups.is_empty() {
+            empty(ui, "Tu música guardada aparece aquí.", p);
+            return;
+        }
+        let current = match (self.page, &self.opened) {
+            (Page::Opened, Some(opened)) if opened.kind == kind => {
+                Some((opened.title.as_str(), opened.author.as_str()))
+            }
+            _ => None,
+        };
+        let mut open = None;
+        let art = &mut self.art;
+        scroll_rows(ui, kind, HEIGHT, groups.len(), |ui, i| {
+            let group = &groups[i];
+            let key = group.songs.iter().find_map(|s| s.art.as_deref());
+            let detail = match group.detail.as_str() {
+                "" => song_count(group.songs.len()),
+                detail => detail.to_owned(),
+            };
+            let active = current == Some((group.title.as_str(), group.detail.as_str()));
+            let sense = Sense::click();
+            if media_row(ui, key, &group.title, &detail, "", active, sense, art, p).clicked() {
+                open = Some(group.clone());
+            }
+        });
+        if let Some(group) = open {
+            self.open_group(kind, &group);
+        }
+    }
+
+    fn draw_account(&mut self, ui: &mut Ui, rail: bool, p: &Palette) {
+        let size = vec2(ui.available_width(), ACCOUNT_HEIGHT - 4.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 10.0, p.raised);
+        }
+        if response.has_focus() {
+            let stroke = Stroke::new(1.5, p.accent);
+            ui.painter().rect_stroke(rect, 10.0, stroke, egui::StrokeKind::Inside);
+        }
+        let center = if rail { rect.center() } else { rect.left_center() + vec2(26.0, 0.0) };
+        self.paint_avatar(ui, center, p);
+        if !rail {
+            let name = match self.spotify.profile.name.as_str() {
+                "" => "Cuenta",
+                name => name,
+            };
+            let status = match self.spotify.library {
+                LibraryStatus::Ready => "Spotify conectado",
+                LibraryStatus::NoClientId => "Conecta Spotify",
+                LibraryStatus::LoginPending => "Autoriza en el navegador",
+                _ => "Inicia sesión en Spotify",
+            };
+            let text = rect.with_min_x(center.x + 32.0);
+            let (above, below) = text.split_top_bottom_at_y(text.center().y);
+            let above = above.with_min_y(above.bottom() - 19.0);
+            text_in(ui, above, name, body(14.0), p.ink, Align::Min);
+            text_in(ui, below.with_max_y(below.top() + 17.0), status, body(12.0), p.muted, Align::Min);
+        }
+        describe(&response, "Cuenta y ajustes");
+        // Los clics en el campo de la dirección no deben cerrarlo.
+        let popup = Popup::menu(&response)
+            .gap(4.0)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        menu(popup, 250.0, p, |ui| self.draw_account_menu(ui, p));
+    }
+
+    /// Foto elegida, la de Spotify o la inicial del nombre, con un punto que
+    /// indica si Spotify está conectado.
+    fn paint_avatar(&mut self, ui: &Ui, center: Pos2, p: &Palette) {
+        const RADIUS: f32 = 17.0;
+        let profile = &self.spotify.profile;
+        let photo = self
+            .avatar
+            .texture
+            .clone()
+            .or_else(|| profile.art.as_deref().and_then(|key| self.art.get(key)));
+        let place = Rect::from_center_size(center, Vec2::splat(RADIUS * 2.0));
+        let painter = ui.painter();
+        painter.circle_stroke(center, RADIUS + 3.0, Stroke::new(1.5, p.mark));
+        // También detrás de la foto, que puede ser transparente.
+        painter.circle_filled(center, RADIUS - 0.5, p.accent);
+        if let Some(texture) = photo {
+            egui::Image::new(&texture).corner_radius(RADIUS as u8).paint_at(ui, place);
+        } else {
+            match profile.name.chars().next() {
+                Some(initial) => {
+                    let initial = initial.to_uppercase().to_string();
+                    text_in(ui, place, &initial, display(17.0), p.on_accent, Align::Center);
+                }
+                None => paint_icon(painter, center, Icon::Person, p.on_accent),
+            }
+        }
+        let dot = center + vec2(13.0, 13.0);
+        painter.circle_filled(dot, 6.5, p.far);
+        if self.spotify.library == LibraryStatus::Ready {
+            painter.circle_filled(dot, 4.5, Color32::from_rgb(30, 190, 95));
+        } else {
+            painter.circle_stroke(dot, 3.8, Stroke::new(1.5, p.muted));
+        }
+    }
+
+    fn draw_account_menu(&mut self, ui: &mut Ui, p: &Palette) {
+        match self.spotify.library {
+            LibraryStatus::LoggedOut | LibraryStatus::Failed(_) => {
+                if menu_item(ui, "Iniciar sesión en Spotify", false, p) {
+                    self.spotify.login();
+                    ui.close();
+                }
+            }
+            LibraryStatus::LoginPending => {
+                if menu_item(ui, "Cancelar inicio de sesión", false, p) {
+                    self.spotify.cancel_login(LibraryStatus::LoggedOut);
+                    ui.close();
+                }
+            }
+            _ => {}
+        }
+        let pages = [
+            ("Fuentes de música", Page::Sources),
+            ("Ecualizador", Page::Equalizer),
+            ("Temas", Page::Themes),
+        ];
+        let shown = if tools_fit(ui.ctx()) { 1 } else { pages.len() };
+        for (label, page) in pages.into_iter().take(shown) {
+            if menu_item(ui, label, self.page == page, p) {
+                self.page = page;
+                self.show_content();
+                ui.close();
+            }
+        }
+        menu_line(ui, p);
+        self.draw_avatar_menu(ui, p);
+    }
+
+    fn draw_avatar_menu(&mut self, ui: &mut Ui, p: &Palette) {
+        if menu_item(ui, "Elegir foto…", false, p) {
+            ui.close();
+            self.choose_avatar();
+        }
+        if self.avatar.texture.is_some() && menu_item(ui, "Quitar foto", false, p) {
+            ui.close();
+            if let Err(err) = self.avatar.remove() {
+                self.notify(format!("No se pudo quitar la foto: {err}"));
+            }
+        }
+        let mut save = false;
+        ui.horizontal(|ui| {
+            let field = egui::TextEdit::singleline(&mut self.avatar.url)
+                .hint_text("https:// de una imagen")
+                .margin(egui::Margin::symmetric(10, 8))
+                .desired_width(ui.available_width() - 56.0 - 6.0);
+            let field = ui.add(field);
+            save = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let text = egui::RichText::new("Usar").color(p.on_accent);
+            let size = vec2(56.0, field.rect.height());
+            save |= ui.add(egui::Button::new(text).fill(p.accent).min_size(size)).clicked();
+        });
+        if save && !self.avatar.url.trim().is_empty() {
+            let url = std::mem::take(&mut self.avatar.url);
+            self.avatar.choose(Source::Url(url));
+            ui.close();
+        }
+        menu_note(ui, "PNG o JPEG, hasta 5 MB.", p);
+    }
+
+    /// Tarjetas con portada; devuelve la que se eligió.
+    pub(super) fn draw_cards(
+        &mut self,
+        ui: &mut Ui,
+        rows: usize,
+        cards: &[(Option<&str>, &str, &str)],
+        p: &Palette,
+    ) -> Option<usize> {
+        const GAP: f32 = 14.0;
+        const CAPTION: f32 = 42.0;
+        let width = ui.available_width() - 12.0;
+        let columns = ((width + GAP) / (124.0 + GAP)).floor().max(2.0);
+        let cell = (width - GAP * (columns - 1.0)) / columns;
+        let columns = columns as usize;
+        let mut clicked = None;
+        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        for (line, cards) in cards.chunks(columns).take(rows).enumerate() {
+            ui.horizontal(|ui| {
+                for (i, (key, title, detail)) in cards.iter().enumerate() {
+                    let size = vec2(cell, cell + CAPTION);
+                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let cover = Rect::from_min_size(rect.min, vec2(cell, cell));
+                    paint_cover(ui, cover, *key, &mut self.art, p);
+                    if response.hovered() || response.has_focus() {
+                        let stroke = Stroke::new(2.0, p.accent);
+                        ui.painter().rect_stroke(cover, 6.0, stroke, egui::StrokeKind::Inside);
+                    }
+                    let top = cover.left_bottom() + vec2(0.0, 4.0);
+                    let above = Rect::from_min_size(top, vec2(cell, 20.0));
+                    text_in(ui, above, title, body(14.0), p.ink, Align::Min);
+                    let below = above.translate(vec2(0.0, 18.0));
+                    text_in(ui, below, detail, body(12.5), p.muted, Align::Min);
+                    describe(&response, title);
+                    if response.clicked() {
+                        clicked = Some(line * columns + i);
+                    }
+                }
+            });
+        }
+        clicked
+    }
+}
+
+/// Entrada de navegación: icono y nombre, o solo el icono.
+fn nav(ui: &mut Ui, icon: Icon, label: &str, active: bool, rail: bool, p: &Palette) -> bool {
+    if rail {
+        return icon_button(ui, icon, label, active, p).clicked();
+    }
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+    if response.hovered() || active {
+        ui.painter().rect_filled(rect, 8.0, p.raised);
+    }
+    if response.has_focus() {
+        let stroke = Stroke::new(1.5, p.accent);
+        ui.painter().rect_stroke(rect, 8.0, stroke, egui::StrokeKind::Inside);
+    }
+    let color = if active { p.mark } else { p.ink };
+    paint_icon(ui.painter(), rect.left_center() + vec2(22.0, 0.0), icon, color);
+    text_in(ui, rect.with_min_x(rect.left() + 46.0), label, display(15.0), color, Align::Min);
+    describe(&response, label);
+    response.clicked()
+}

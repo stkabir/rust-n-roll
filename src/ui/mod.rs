@@ -1,127 +1,344 @@
-//! Interfaz: el visor siempre a la vista, un panel con la música a su lado y
-//! la barra de reproducción abajo. Cada archivo aporta un `impl RnrApp`.
+//! Interfaz: biblioteca a la izquierda, visor y contenido al centro, cola a la
+//! derecha y la barra de reproducción abajo. Cada archivo aporta un `impl RnrApp`.
 
+mod equalizer;
 mod library;
+mod lists;
 mod side;
-mod songs;
+mod sidebar;
+pub mod songs;
 mod sources;
+mod themes;
 pub mod theme;
+pub mod tracks;
 mod transport;
 pub mod widgets;
+mod window;
 
 use std::time::Duration;
 
 use eframe::egui::{
-    self, emath::{easing, GuiRounding}, vec2, Align, Color32, Frame, Id, Layout, Margin, Rect, Sense, Ui,
-    UiBuilder,
+    self, emath::{easing, GuiRounding}, vec2, Align, Color32, CursorIcon, Frame, Id, Layout, Margin, Rangef, Rect,
+    Sense, Stroke, Ui, UiBuilder,
 };
 
 use eframe::{egui_wgpu, wgpu};
 use veeet::viz::render::WaveRenderer;
 
-use crate::app::{Panel, RnrApp};
+use crate::app::{Page, RnrApp};
+use crate::config::Config;
 use theme::{body, display, Palette};
-use widgets::text_in;
+use widgets::{describe, icon_button, menu, menu_item, paint_icon, text_in, Icon};
 
-/// Por debajo de este ancho el panel va debajo del visor.
+/// Por debajo de este ancho queda una sola columna.
 const COMPACT: f32 = 760.0;
-const BAR_HEIGHT: f32 = 88.0;
-/// Aire alrededor del visor.
-const GAP: f32 = 10.0;
+/// Ancho necesario para ver las dos columnas completas.
+const WIDE: f32 = 1000.0;
+const BAR_HEIGHT: f32 = 92.0;
+/// Anchos posibles de las columnas izquierda y derecha.
+const LEFT: Rangef = Rangef { min: 200.0, max: 420.0 };
+const RIGHT: Rangef = Rangef { min: 260.0, max: 480.0 };
+/// Lo que siempre le queda al centro.
+const CENTER: f32 = 360.0;
+/// Columna izquierda reducida a iconos.
+const RAIL: f32 = 56.0;
+
+/// Lo que rodea al visor en este cuadro.
+struct View {
+    /// La cola ocupa el lugar de la página, en ventanas angostas.
+    side: bool,
+    /// Los botones de la ventana van sobre el visor.
+    floating: bool,
+    /// Sin actividad: se esconden los botones.
+    idle: bool,
+    /// Dónde empieza la barra de reproducción.
+    bar_top: f32,
+}
 
 impl RnrApp {
     pub(crate) fn draw(&mut self, ui: &mut Ui) {
-        let p = Palette::new(self.theme);
+        let center_colors = Palette::center(self.shown);
+        let columns = Palette::columns(self.shown);
+        let (p, k) = (&center_colors, &columns);
         let full = ui.max_rect();
         let compact = full.width() < COMPACT;
+        let slide = |id: &str, open: bool| {
+            let easing = easing::cubic_out;
+            ui.ctx().animate_bool_with_time_and_easing(Id::unique(id), open, 0.2, easing)
+        };
 
-        // A pantalla completa los controles se ocultan tras 2.5 s sin uso.
-        if self.fullscreen && self.last_input.elapsed() > Duration::from_millis(2500) {
-            self.draw_scene(ui, full, full);
-            return;
+        // Con el visor ampliado, la barra aparece al acercar el cursor abajo. Una
+        // columna abierta la deja fija.
+        let fixed = !self.scene_big || self.sidebar_open || self.side_open;
+        let shown = slide("bar-shown", fixed || self.near_bar(ui, full));
+        let bar_top = full.bottom() - (BAR_HEIGHT * shown).round();
+        let bar = Rect::from_min_size(
+            egui::pos2(full.left(), bar_top),
+            vec2(full.width(), BAR_HEIGHT),
+        );
+        let reserved = (BAR_HEIGHT * slide("bar-fixed", fixed)).round();
+        let content = full.with_max_y(full.bottom() - reserved);
+
+        let right_open = slide("side-open", self.side_open && !compact);
+        let left_open = slide("sidebar-open", self.sidebar_open);
+        let rail = compact || (self.side_open && full.width() < WIDE);
+        // La izquierda cede a la derecha su espacio mínimo.
+        let free = full.width() - CENTER;
+        let left_width = if rail {
+            RAIL
+        } else {
+            self.columns[0].min(free - RIGHT.min * right_open).clamp(LEFT.min, LEFT.max)
+        };
+        let right_width =
+            self.columns[1].min(free - left_width * left_open).clamp(RIGHT.min, RIGHT.max);
+        let (left, rest) =
+            content.split_left_right_at_x(content.left() + (left_width * left_open).round());
+        let (center, right) = rest.split_left_right_at_x(rest.right() - (right_width * right_open).round());
+
+        ui.painter().rect_filled(full, 0.0, k.far);
+        if !self.fullscreen {
+            window::title_strip(ui, full);
         }
+        // Las columnas entran y salen deslizándose, sin cambiar de ancho.
+        if left_open > 0.0 {
+            let column = Rect::from_min_max(
+                egui::pos2(left.right() - left_width, left.top()),
+                left.right_bottom(),
+            );
+            paint_zone(ui, left, k);
+            let margin = vec2(if rail { 6.0 } else { 10.0 }, 8.0);
+            region(ui, "left", column, left, k, margin, |ui| self.draw_sidebar(ui, rail, k));
+        }
+        // Sin la columna derecha, los botones de la ventana van sobre el visor.
+        let floating = right_open < 0.5;
+        // Con el mouse quieto, sobre el visor ampliado no queda nada.
+        let idle = self.scene_big
+            && self.last_input.elapsed() > Duration::from_millis(2500)
+            && !egui::Popup::is_any_open(ui.ctx());
+        if idle && !fixed {
+            ui.ctx().set_cursor_icon(CursorIcon::None);
+        }
+        let view = View {
+            side: compact && self.side_open,
+            floating: floating && !self.fullscreen,
+            idle,
+            bar_top,
+        };
+        self.draw_center(ui, center, view, p, k);
+        if right_open > 0.0 {
+            paint_zone(ui, right, k);
+            let below = right.with_min_y(right.top() + window::BUTTONS_HEIGHT);
+            let column = Rect::from_min_size(below.min, vec2(right_width, below.height()));
+            let margin = vec2(side::SIDE_MARGIN, 12.0);
+            region(ui, "right", column, below, k, margin, |ui| self.draw_side(ui, k));
+        }
+        if left_open == 1.0 && !rail {
+            self.resize_column(ui, 0, left, k);
+        }
+        if right_open == 1.0 {
+            self.resize_column(ui, 1, right, k);
+        }
+        if shown > 0.0 {
+            self.draw_bar(ui, bar, compact, k);
+        }
+        if !self.fullscreen {
+            if !(floating && idle) {
+                self.draw_window_buttons(ui, full, floating, k);
+            }
+            window::resize_edges(ui, full);
+        }
+        self.draw_playlist_picker(ui, p);
+        self.draw_notice(ui, center, p);
+    }
 
-        let (content, bar) = full.split_top_bottom_at_y(full.bottom() - BAR_HEIGHT);
-        let open = ui.ctx().animate_bool_with_time_and_easing(
-            Id::unique("panel-open"),
-            self.panel_open,
+    /// Borde de una columna, que cambia su ancho al arrastrarlo. Doble clic le
+    /// devuelve el original.
+    fn resize_column(&mut self, ui: &Ui, index: usize, column: Rect, k: &Palette) {
+        let (x, limits) = if index == 0 { (column.right(), LEFT) } else { (column.left(), RIGHT) };
+        let edge = Rect::from_x_y_ranges(Rangef::point(x).expand(4.0), column.y_range());
+        let response = ui
+            .interact(edge, Id::unique(("resize-column", index)), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if response.hovered() || response.dragged() {
+            ui.painter().vline(x, column.y_range(), Stroke::new(2.0, k.accent));
+        }
+        if response.double_clicked() {
+            self.columns[index] = Config::default().columns[index];
+            self.save_config();
+        } else if response.dragged()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let width = if index == 0 { pointer.x - column.left() } else { column.right() - pointer.x };
+            self.columns[index] = width.clamp(limits.min, limits.max);
+        }
+        if response.drag_stopped() {
+            self.save_config();
+        }
+    }
+
+    /// El cursor está donde aparece la barra, o la está usando.
+    fn near_bar(&self, ui: &Ui, full: Rect) -> bool {
+        let id = Id::unique("bar-near");
+        let was_near = ui.data(|d| d.get_temp(id)).unwrap_or(false);
+        // Ya visible, incluye el botón que trae el contenido, justo encima.
+        let height = if was_near { BAR_HEIGHT + 48.0 } else { 70.0 };
+        let zone = full.with_min_y(full.bottom() - height);
+        let inside = ui.ctx().pointer_latest_pos().is_some_and(|pos| zone.contains(pos));
+        let busy = was_near
+            && (ui.input(|i| i.pointer.any_down()) || egui::Popup::is_any_open(ui.ctx()));
+        ui.data_mut(|d| d.insert_temp(id, inside || busy));
+        inside || busy
+    }
+
+    fn draw_bar(&mut self, ui: &mut Ui, bar: Rect, compact: bool, k: &Palette) {
+        ui.painter().rect_filled(bar, 0.0, k.far);
+        // Que los clics en la barra no lleguen al visor.
+        ui.interact(bar, Id::unique("bar"), Sense::click_and_drag());
+        region(ui, "transport", bar, bar, k, vec2(16.0, 10.0), |ui| self.draw_transport(ui, compact, k));
+    }
+
+    /// Visor arriba y página debajo. En ventanas angostas, la cola ocupa el
+    /// lugar de la página.
+    fn draw_center(&mut self, ui: &mut Ui, rect: Rect, view: View, p: &Palette, k: &Palette) {
+        let View { side, floating, idle, bar_top } = view;
+        let t = ui.ctx().animate_bool_with_time_and_easing(
+            Id::unique("scene-big"),
+            (self.scene_big || self.page_hidden) && !side,
             0.2,
             easing::cubic_out,
         );
-        // El panel empuja al visor en vez de taparlo.
-        let (panel, free) = if compact {
-            let height = (content.height() * 0.6).round();
-            let edge = content.bottom() - height * open;
-            let panel = Rect::from_min_size(
-                egui::pos2(content.left(), edge),
-                vec2(content.width(), height),
-            );
-            (panel, content.with_max_y(edge))
-        } else {
-            let width = (content.width() * 0.38).clamp(330.0, 440.0).round();
-            let edge = content.left() + width * open;
-            let panel = Rect::from_min_size(
-                egui::pos2(edge - width, content.top()),
-                vec2(width, content.height()),
-            );
-            (panel, content.with_min_x(edge))
-        };
-
-        // Sin panel, el visor llega a los bordes de la ventana por igual.
-        let margin = egui::Margin {
-            left: if compact { GAP } else { GAP * (1.0 - open) } as i8,
-            right: GAP as i8,
-            top: if compact { GAP as i8 } else { 4 },
-            bottom: 0,
-        };
-        // En píxeles enteros, para que el redondeo tape justo las esquinas.
-        let free = (free - margin).round_to_pixels(ui.pixels_per_point());
-        let scene = if self.fullscreen { full } else { free };
-        ui.painter().rect_filled(full, 0.0, p.base);
+        // El visor es más alto que el contenido, salvo cuando la cola va debajo.
+        let list = !side && matches!(self.page, Page::Songs | Page::Opened);
+        let share = ui.ctx().animate_value_with_time(
+            Id::unique("scene-share"),
+            if side { 0.35 } else if list { 0.55 } else { 0.6 },
+            0.2,
+        );
+        let height = egui::lerp(rect.height() * share..=rect.height(), t);
+        let (scene, page) = rect.split_top_bottom_at_y(rect.top() + height);
+        let scene = scene.round_to_pixels(ui.pixels_per_point());
+        let free = scene.with_max_y(scene.bottom().min(bar_top));
         self.draw_scene(ui, scene, free);
-        if !self.fullscreen {
-            round_corners(ui, scene, 14.0, p.base);
-        }
-        if open > 0.0 {
-            let visible = panel.intersect(content);
-            region(ui, panel, visible, p.base, vec2(16.0, 10.0), |ui| self.draw_panel(ui, &p));
-        }
-        region(ui, bar, bar, p.base, vec2(16.0, 8.0), |ui| self.draw_transport(ui, compact, &p));
-        self.draw_notice(ui, free, &p);
-    }
 
-    fn draw_panel(&mut self, ui: &mut Ui, p: &Palette) {
-        match self.panel {
-            Panel::Library => self.draw_library(ui, p),
-            Panel::Queue => self.draw_queue(ui, p),
-            Panel::Equalizer => self.draw_equalizer(ui, p),
-            Panel::Scenes => self.draw_scenes(ui, p),
-            Panel::Sources => {
-                self.panel_title(ui, "Fuentes de música", p);
-                self.draw_sources(ui, p);
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
+        if !side && !idle && (ui.rect_contains_pointer(free) || menu_open) {
+            self.draw_scene_buttons(ui, free, floating, p);
+        }
+        if page.height() >= 40.0 {
+            if side {
+                paint_zone(ui, page, k);
+                let margin = vec2(side::SIDE_MARGIN, 12.0);
+                region(ui, "right-below", page, page, k, margin, |ui| self.draw_side(ui, k));
+            } else {
+                paint_zone(ui, page, p);
+                region(ui, "page", page, page, p, vec2(14.0, 4.0), |ui| self.draw_page(ui, p));
             }
         }
+        if !side && !idle {
+            let above_bar = rect.with_max_y(rect.bottom().min(bar_top));
+            self.draw_handle(ui, above_bar, scene.bottom(), p);
+        }
     }
 
-    /// Muestra una página del panel; si ya estaba a la vista, la cierra.
-    pub(super) fn toggle_panel(&mut self, panel: Panel) {
-        if self.panel_open && self.panel == panel {
-            self.panel_open = false;
+    /// Botones sobre el visor: elegir escena y ampliarlo.
+    fn draw_scene_buttons(&mut self, ui: &mut Ui, scene: Rect, floating: bool, p: &Palette) {
+        let light = Palette::on_scene(self.shown);
+        let shift = if floating { window::BUTTONS_WIDTH + 14.0 } else { 0.0 };
+        let corner = scene.right_top() + vec2(-84.0 - shift, 16.0);
+        let pill = Rect::from_min_size(corner, vec2(74.0, 34.0));
+        ui.painter().rect_filled(pill, 17.0, Color32::from_black_alpha(140));
+        let builder = UiBuilder::new()
+            .id_salt("scene-buttons")
+            .max_rect(pill.shrink2(vec2(4.0, 1.0)))
+            .layout(Layout::left_to_right(Align::Center));
+        ui.scope_builder(builder, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let scenes = icon_button(ui, Icon::Scenes, "Escenas", false, &light);
+            if scenes.clicked() {
+                self.rescan_presets();
+            }
+            // Sigue abierto al elegir, para comparar escenas.
+            let popup = egui::Popup::menu(&scenes)
+                .gap(6.0)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let height = ui.ctx().content_rect().height() - 120.0;
+            menu(popup, 180.0, p, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| self.draw_scenes(ui, p));
+            });
+            let (icon, label) = if self.scene_big {
+                (Icon::Shrink, "Reducir visor")
+            } else {
+                (Icon::Expand, "Ampliar visor")
+            };
+            if icon_button(ui, icon, label, false, &light).clicked() {
+                self.toggle_scene();
+            }
+        });
+    }
+
+    fn draw_scenes(&mut self, ui: &mut Ui, p: &Palette) {
+        let mut chosen = None;
+        for (i, entry) in self.presets.iter().enumerate() {
+            // Sin elección guardada se usa la primera.
+            let active = self.active_preset_id.as_ref().map_or(i == 0, |id| *id == entry.id);
+            if menu_item(ui, &entry.name, active, p) {
+                chosen = Some(entry.clone());
+            }
+        }
+        if let Some(entry) = chosen {
+            self.apply_preset(entry);
+        }
+    }
+
+    fn toggle_scene(&mut self) {
+        if self.scene_big {
+            self.shrink_scene();
         } else {
-            self.panel = panel;
-            self.panel_open = true;
+            self.enlarge_scene();
+        }
+    }
+
+    /// Botón en la unión del visor con el contenido, que minimiza la página o la trae.
+    fn draw_handle(&mut self, ui: &mut Ui, rect: Rect, edge: f32, p: &Palette) {
+        let y = edge.min(rect.bottom() - 18.0);
+        let pill = Rect::from_center_size(egui::pos2(rect.center().x, y), vec2(52.0, 22.0));
+        let response = ui.interact(pill, Id::unique("scene-handle"), Sense::click());
+        let active = response.hovered() || response.has_focus();
+        let (fill, color) = if active { (p.accent, p.on_accent) } else { (p.base, p.ink) };
+        ui.painter().rect_filled(pill, 11.0, fill);
+        ui.painter().rect_stroke(pill, 11.0, Stroke::new(1.0, p.line), egui::StrokeKind::Inside);
+        let hidden = self.scene_big || self.page_hidden;
+        let (icon, label) = if hidden {
+            (Icon::Up, "Mostrar contenido")
+        } else {
+            (Icon::Down, "Ocultar contenido")
+        };
+        paint_icon(ui.painter(), pill.center(), icon, color);
+        describe(&response, label);
+        if response.on_hover_text(label).clicked() {
+            if hidden {
+                self.show_content();
+            } else {
+                self.page_hidden = true;
+            }
         }
     }
 
     /// El visor, en `rect`. `free` es la parte que ningún control tapa.
     fn draw_scene(&mut self, ui: &mut Ui, rect: Rect, free: Rect) {
-        self.scene_size = rect.size();
+        self.scene_rect = rect;
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             SceneCallback(rect.size()),
         ));
-        let response = ui.interact(free, Id::unique("scene"), Sense::click());
+        let response = ui.interact(free, Id::unique("scene"), Sense::click_and_drag());
+        if !self.fullscreen {
+            window::drag_window(ui, &response);
+        }
         if response.double_clicked() {
             self.set_fullscreen(ui.ctx(), !self.fullscreen);
         }
@@ -144,9 +361,10 @@ impl RnrApp {
                 let t = started.elapsed().as_secs_f32();
                 let alpha = (t / 0.4).min((6.0 - t) / 1.2).clamp(0.0, 1.0);
                 if alpha > 0.0 {
-                    let white = Color32::from_white_alpha((alpha * 255.0) as u8);
-                    let soft = Color32::from_white_alpha((alpha * 200.0) as u8);
-                    text_in(&overlay, title, &song.title, display(30.0), white, Align::Min);
+                    let light = Palette::on_scene(self.shown);
+                    let (bright, soft) =
+                        (light.mark.gamma_multiply(alpha), light.ink.gamma_multiply(alpha));
+                    text_in(&overlay, title, &song.title, display(30.0), bright, Align::Min);
                     text_in(&overlay, artist, song.artist_label(), body(15.0), soft, Align::Min);
                 }
             }
@@ -223,46 +441,37 @@ impl egui_wgpu::CallbackTrait for SceneCallback {
     }
 }
 
-/// Redondea un área ya pintada, tapando sus esquinas con el fondo.
-fn round_corners(ui: &Ui, rect: Rect, radius: f32, fill: Color32) {
-    for (corner, sx, sy) in [
-        (rect.left_top(), 1.0, 1.0),
-        (rect.right_top(), -1.0, 1.0),
-        (rect.right_bottom(), -1.0, -1.0),
-        (rect.left_bottom(), 1.0, -1.0),
-    ] {
-        let center = corner + vec2(sx, sy) * radius;
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(corner, fill);
-        for i in 0..=12u32 {
-            let a = i as f32 / 12.0 * std::f32::consts::FRAC_PI_2;
-            mesh.colored_vertex(center - radius * vec2(sx * a.cos(), sy * a.sin()), fill);
-            if i > 0 {
-                mesh.add_triangle(0, i, i + 1);
-            }
-        }
-        ui.painter().add(mesh);
-    }
-    // Suaviza el borde de la curva.
-    let stroke = egui::Stroke::new(1.5, fill);
-    ui.painter().rect_stroke(rect, radius, stroke, egui::StrokeKind::Middle);
+/// Fondo de una zona, con su degradado si el tema mezcla colores.
+fn paint_zone(ui: &Ui, rect: Rect, p: &Palette) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), p.base);
+    mesh.colored_vertex(rect.right_top(), p.base);
+    mesh.colored_vertex(rect.right_bottom(), p.far);
+    mesh.colored_vertex(rect.left_bottom(), p.far);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
 }
 
-/// Zona con fondo propio. `visible` recorta lo que aún no entra en pantalla.
+/// Zona con sus propios colores. `visible` recorta lo que no está en pantalla.
+/// El nombre le da una identidad fija: sin él, cambiaría cuando aparece algo
+/// antes, y egui cerraría los menús recién abiertos.
 fn region(
     ui: &mut Ui,
+    name: &str,
     rect: Rect,
     visible: Rect,
-    fill: Color32,
+    p: &Palette,
     margin: egui::Vec2,
     add: impl FnOnce(&mut Ui),
 ) {
-    ui.painter().rect_filled(visible, 0.0, fill);
     let builder = UiBuilder::new()
+        .scope_id(Id::unique(("region", name)))
         .max_rect(rect.shrink2(margin))
         .layout(Layout::top_down(Align::Min));
     ui.scope_builder(builder, |ui| {
         ui.set_clip_rect(visible);
+        *ui.visuals_mut() = theme::visuals(p);
         add(ui);
     });
 }

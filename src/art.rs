@@ -11,6 +11,10 @@ use lofty::file::TaggedFileExt;
 
 /// Lado de la miniatura, en píxeles.
 const SIZE: u32 = 192;
+/// Lado de la portada grande.
+const LARGE: u32 = 640;
+/// Distingue a las portadas grandes en la caché.
+const LARGE_PREFIX: &str = "large:";
 /// Al pasar de este número se sueltan las que no están a la vista.
 const MAX_ENTRIES: usize = 300;
 const WORKERS: usize = 4;
@@ -38,7 +42,7 @@ impl ArtCache {
                     let Ok(key) = pending.lock().unwrap().recv() else {
                         return;
                     };
-                    if let Some(image) = load(&key).and_then(|bytes| thumbnail(&bytes))
+                    if let Some(image) = image(&key)
                         && done.send((key, image)).is_err()
                     {
                         return;
@@ -58,6 +62,11 @@ impl ArtCache {
         let _ = self.requests.send(key.to_owned());
         self.entries.insert(key.to_owned(), Entry { texture: None, used: Instant::now() });
         None
+    }
+
+    /// Portada en grande. Mientras carga, o si no existe, la miniatura.
+    pub fn get_large(&mut self, key: &str) -> Option<egui::TextureHandle> {
+        self.get(&format!("{LARGE_PREFIX}{key}")).or_else(|| self.get(key))
     }
 
     /// Recibe las portadas terminadas. Llamar una vez por cuadro.
@@ -92,10 +101,19 @@ pub fn load(key: &str) -> Option<Vec<u8>> {
     })
 }
 
-fn thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
+fn image(key: &str) -> Option<egui::ColorImage> {
+    match key.strip_prefix(LARGE_PREFIX) {
+        // Spotify publica cada portada en varios tamaños; cambia el prefijo.
+        Some(key) => load(&key.replace("ab67616d00001e02", "ab67616d0000b273"))
+            .and_then(|bytes| scale(&bytes, LARGE)),
+        None => load(key).and_then(|bytes| scale(&bytes, SIZE)),
+    }
+}
+
+fn scale(bytes: &[u8], size: u32) -> Option<egui::ColorImage> {
     let image = image::load_from_memory(bytes).ok()?;
     let rgba = image
-        .resize_to_fill(SIZE, SIZE, image::imageops::FilterType::Triangle)
+        .resize_to_fill(size, size, image::imageops::FilterType::Triangle)
         .to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied([SIZE as usize; 2], rgba.as_raw()))
+    Some(egui::ColorImage::from_rgba_unmultiplied([size as usize; 2], rgba.as_raw()))
 }

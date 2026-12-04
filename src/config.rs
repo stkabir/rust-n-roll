@@ -1,24 +1,13 @@
 //! Configuración persistente de Rust'n'Roll en `%APPDATA%\rust-n-roll\config.toml`.
 
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum Theme {
-    #[default]
-    Dark,
-    Light,
-}
-
-impl Theme {
-    pub fn toggle(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-}
+use crate::song::Sort;
+use crate::themes::{Colors, Theme};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WindowCfg {
@@ -63,7 +52,6 @@ impl Default for EqCfg {
 #[serde(default)]
 pub struct Config {
     pub volume: f32,
-    pub theme: Theme,
     /// Id del preset activo (`veeet::preset`); `None` = fábrica.
     pub preset: Option<String>,
     /// Carpeta de presets compartida con Veeet; `None` = `%APPDATA%\veeet\presets`.
@@ -76,23 +64,49 @@ pub struct Config {
     pub spotify_client_id: Option<String>,
     /// Canción actual dentro de la última cola.
     pub session_index: usize,
+    /// Listas fijadas, por su identidad.
+    pub pins: Vec<String>,
+    pub hide_sidebar: bool,
+    /// Ancho de las columnas izquierda y derecha.
+    pub columns: [f32; 2],
+    /// La interfaz se mueve con la música.
+    pub animate: bool,
+    #[serde(rename = "palette")]
+    pub colors: Colors,
+    /// Orden de las canciones en las listas.
+    pub sort: Sort,
     pub eq: EqCfg,
     pub window: WindowCfg,
+    /// Segundos que se mezclan dos archivos seguidos; 0 = sin mezcla.
+    pub crossfade: f32,
+    /// El archivo estaba dañado y se empezó con los valores de fábrica.
+    #[serde(skip)]
+    pub damaged: bool,
+    /// Temas guardados por el usuario.
+    pub themes: Vec<Theme>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             volume: 0.8,
-            theme: Theme::default(),
             preset: None,
             presets_root: None,
             last_dir: None,
             music_folders: Vec::new(),
             spotify_client_id: None,
             session_index: 0,
+            pins: Vec::new(),
+            hide_sidebar: false,
+            columns: [250.0, 310.0],
+            animate: true,
+            colors: Colors::default(),
+            sort: Sort::default(),
             eq: EqCfg::default(),
             window: WindowCfg::default(),
+            crossfade: 0.0,
+            damaged: false,
+            themes: Vec::new(),
         }
     }
 }
@@ -116,31 +130,89 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(config) => config,
-                Err(err) => {
-                    log::warn!("config.toml inválido ({err}); usando valores por defecto");
-                    Config::default()
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let result = fs::read_to_string(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| Ok(toml::from_str::<Config>(&text)?));
+        match result {
+            Ok(config) => config,
+            Err(_) if !path.exists() => Config::default(),
+            Err(err) => {
+                log::warn!("config.toml inválido ({err:#}); usando valores por defecto");
+                // El próximo guardado lo reemplaza: conservar una copia.
+                if let Err(err) = fs::copy(path, path.with_extension("bak.toml")) {
+                    log::warn!("No se pudo copiar la config dañada: {err}");
                 }
-            },
-            Err(_) => Config::default(),
+                Config { damaged: true, ..Config::default() }
+            }
         }
     }
 
     pub fn save(&self) {
         let dir = Self::dir();
-        if let Err(err) = std::fs::create_dir_all(&dir) {
+        if let Err(err) = fs::create_dir_all(&dir) {
             log::warn!("No se pudo crear {}: {err}", dir.display());
             return;
         }
         match toml::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(err) = std::fs::write(Self::path(), text) {
+                if let Err(err) = write_file(&Self::path(), text.as_bytes()) {
                     log::warn!("No se pudo guardar la config: {err}");
                 }
             }
             Err(err) => log::warn!("No se pudo serializar la config: {err}"),
         }
+    }
+}
+
+/// Escribe un archivo completo o deja el anterior intacto.
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = File::create(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("rnr-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert!(!Config::load_from(&path).damaged);
+        write_file(&path, b"volume = ").unwrap();
+        assert!(Config::load_from(&path).damaged);
+        assert_eq!(fs::read(dir.join("config.bak.toml")).unwrap(), b"volume = ");
+        write_file(&path, b"volume = 0.5").unwrap();
+        assert_eq!(Config::load_from(&path).volume, 0.5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_colors_give_way_to_the_factory_theme() {
+        let text = "volume = 0.5\n[palette]\nbackground = \"#949ebb\"\ntext = \"#ffffff\"";
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(config.volume, 0.5);
+        assert_eq!(config.colors, Colors::default());
+    }
+
+    #[test]
+    fn colors_survive_a_restart() {
+        let colors = Colors { columns: [1, 2, 3], ..Default::default() };
+        let themes = vec![Theme { name: "Mío".into(), colors }];
+        let pins = vec!["liked".into()];
+        let config = Config { colors, themes: themes.clone(), pins, ..Default::default() };
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("#010203"));
+        let read: Config = toml::from_str(&text).unwrap();
+        assert_eq!((read.colors, read.themes), (colors, themes));
     }
 }
