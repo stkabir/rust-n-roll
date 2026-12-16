@@ -4,18 +4,21 @@ use eframe::egui::{
     self, vec2, Align, Color32, Layout, Popup, PopupCloseBehavior, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2,
 };
 
-use super::songs::{media_row, paint_cover, HEIGHT};
+use super::songs::{media_card, media_row, paint_cover, HEIGHT};
 use super::theme::{body, display, Palette};
 use super::transport::tools_fit;
 use super::widgets::{
-    chip, describe, empty, icon_button, menu, menu_item, menu_line, menu_note, paint_icon, row_action, scroll_rows,
-    text_in, Icon,
+    action_at, chip, describe, empty, grid_cells, grid_toggle, icon_button, menu, menu_item, menu_line, menu_note,
+    paint_icon, scroll_grid, scroll_rows, text_in, Icon, CARD_GAP,
 };
-use crate::app::{song_count, Page, PlaylistSource, RnrApp, Tab};
+use crate::app::{song_count, Page, PlayingFrom, PlaylistSource, RnrApp, Tab};
+use crate::art::ArtCache;
 use crate::avatar::Source;
 use crate::spotify::LibraryStatus;
 
 const ACCOUNT_HEIGHT: f32 = 52.0;
+/// Ancho mínimo de las tarjetas en la columna.
+const CARD: f32 = 92.0;
 
 impl RnrApp {
     /// `rail`: solo iconos. `narrow`: no cabe la columna completa.
@@ -46,11 +49,18 @@ impl RnrApp {
                 if nav(ui, Icon::Settings, "Ajustes (Ctrl+,)", self.page == Page::Settings, rail, p) {
                     self.open_settings();
                 }
+                menu_line(ui, p);
+                self.draw_playlist_covers(ui, p);
                 return;
             }
-            // Va encima de la fila, para recibir sus propios clics.
-            let place = Rect::from_min_size(row.right_top() + vec2(-38.0, 4.0), vec2(32.0, 32.0));
-            let mut corner = ui.new_child(UiBuilder::new().max_rect(place));
+            // Van encima de la fila, para recibir sus propios clics.
+            let place = Rect::from_min_size(row.right_top() + vec2(-70.0, 4.0), vec2(64.0, 32.0));
+            let layout = Layout::left_to_right(Align::Center);
+            let mut corner = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
+            corner.spacing_mut().item_spacing.x = 0.0;
+            if grid_toggle(&mut corner, &mut self.grid_library, p) {
+                self.save_config();
+            }
             self.draw_add_button(&mut corner, p);
             ui.add_space(8.0);
             self.draw_library(ui, p);
@@ -120,25 +130,90 @@ impl RnrApp {
         }
     }
 
+    /// Nombre de la lista abierta; vacío si no hay.
+    /// La lista de la barra lateral que se ve en la página.
+    pub(super) fn shown_list(&self) -> Option<PlayingFrom> {
+        match (self.page, &self.opened) {
+            (Page::Songs, _) => Some(PlayingFrom::All),
+            (Page::Opened, Some(o)) if o.kind == "Lista" => Some(PlayingFrom::Playlist(o.title.clone())),
+            (Page::Opened, Some(o)) => {
+                Some(PlayingFrom::Group(o.kind, o.title.clone(), o.author.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// La música que suena salió de esta lista.
+    fn plays(&self, from: &PlayingFrom) -> bool {
+        self.wants_play() && self.playing_from.as_ref() == Some(from)
+    }
+
+    fn opened_title(&self) -> String {
+        match (self.page, &self.opened) {
+            (Page::Opened, Some(opened)) => opened.title.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Portadas de las listas, para la columna reducida a iconos.
+    fn draw_playlist_covers(&mut self, ui: &mut Ui, p: &Palette) {
+        const COVER: f32 = 40.0;
+        let current = self.opened_title();
+        let pinned: Vec<bool> =
+            self.playlists.iter().map(|list| self.is_pinned(&list.source)).collect();
+        let (mut open, mut pin) = (None, None);
+        let (playlists, art) = (&self.playlists, &mut self.art);
+        scroll_rows(ui, "playlist-covers", COVER + 6.0, playlists.len(), |ui, i| {
+            let playlist = &playlists[i];
+            let size = vec2(ui.available_width(), COVER + 6.0);
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            let cover = Rect::from_center_size(rect.center(), Vec2::splat(COVER));
+            paint_cover(ui, cover, playlist.art.as_deref(), art, p);
+            if response.hovered() || response.has_focus() || playlist.name == current {
+                let stroke = Stroke::new(2.0, p.accent);
+                ui.painter().rect_stroke(cover, 6.0, stroke, egui::StrokeKind::Inside);
+            }
+            describe(&response, &playlist.name);
+            menu(Popup::context_menu(&response), 150.0, p, |ui| {
+                let label = if pinned[i] { "Dejar de fijar" } else { "Fijar" };
+                if menu_item(ui, label, false, p) {
+                    pin = Some(playlist.source.clone());
+                }
+            });
+            if response.on_hover_text(&playlist.name).clicked() {
+                open = Some(playlist.clone());
+            }
+        });
+        if let Some(source) = pin {
+            self.toggle_pin(&source);
+        }
+        if let Some(playlist) = open {
+            self.open_playlist(&playlist);
+        }
+    }
+
     fn draw_playlists(&mut self, ui: &mut Ui, p: &Palette) {
         let mut open = None;
         let mut delete = None;
         let mut all = false;
-        let current = match (self.page, &self.opened) {
-            (Page::Opened, Some(opened)) => opened.title.clone(),
-            _ => String::new(),
-        };
+        let current = self.opened_title();
+        let grid = self.grid_library;
         let pinned: Vec<bool> =
             self.playlists.iter().map(|list| self.is_pinned(&list.source)).collect();
         let mut pin = None;
+        let all_playing = self.plays(&PlayingFrom::All);
+        let playing: Vec<bool> = self
+            .playlists
+            .iter()
+            .map(|list| self.plays(&PlayingFrom::Playlist(list.name.clone())))
+            .collect();
         let (playlists, art) = (&self.playlists, &mut self.art);
         let count = song_count(self.songs.len());
         let on_songs = self.page == Page::Songs;
-        scroll_rows(ui, "playlists", HEIGHT, playlists.len() + 1, |ui, i| {
+        media_list(ui, "playlists", grid, playlists.len() + 1, |ui, i, cell| {
             let Some(i) = i.checked_sub(1) else {
                 let title = "Todas tus canciones";
-                let sense = Sense::click();
-                all = media_row(ui, None, title, &count, "", on_songs, sense, art, p).clicked();
+                all = media(ui, cell, None, title, &count, on_songs, all_playing, art, p).clicked();
                 return;
             };
             let playlist = &playlists[i];
@@ -148,21 +223,28 @@ impl RnrApp {
             };
             let key = playlist.art.as_deref();
             let active = playlist.name == current;
-            let sense = Sense::click();
-            let response = media_row(ui, key, &playlist.name, detail, "", active, sense, art, p);
+            let response =
+                media(ui, cell, key, &playlist.name, detail, active, playing[i], art, p);
+            // En las tarjetas, los botones van en la esquina de la portada.
+            let spot = match cell {
+                Some(_) => response.rect.right_top() + vec2(-19.0, 19.0),
+                None => response.rect.right_center() - vec2(22.0, 0.0),
+            };
             let label = if pinned[i] { "Dejar de fijar" } else { "Fijar" };
-            if row_action(ui, &response, 22.0, Icon::Pin, label, p) {
+            if action_at(ui, &response, spot, Icon::Pin, label, p) {
                 pin = Some(playlist.source.clone());
             } else if let PlaylistSource::File(path) = &playlist.source
-                && row_action(ui, &response, 52.0, Icon::Close, "Borrar lista", p)
+                && action_at(ui, &response, spot - vec2(32.0, 0.0), Icon::Close, "Borrar lista", p)
             {
                 delete = Some((playlist.name.clone(), path.clone()));
             } else if response.clicked() {
                 open = Some(playlist.clone());
             }
             if pinned[i] && !response.contains_pointer() {
-                let center = response.rect.right_center() - vec2(22.0, 0.0);
-                paint_icon(ui.painter(), center, Icon::Pin, p.mark);
+                if cell.is_some() {
+                    ui.painter().circle_filled(spot, 13.0, p.raised);
+                }
+                paint_icon(ui.painter(), spot, Icon::Pin, p.mark);
             }
         });
         if let Some(source) = pin {
@@ -196,8 +278,12 @@ impl RnrApp {
             _ => None,
         };
         let mut open = None;
-        let art = &mut self.art;
-        scroll_rows(ui, kind, HEIGHT, groups.len(), |ui, i| {
+        let playing: Vec<bool> = groups
+            .iter()
+            .map(|g| self.plays(&PlayingFrom::Group(kind, g.title.clone(), g.detail.clone())))
+            .collect();
+        let (grid, art) = (self.grid_library, &mut self.art);
+        media_list(ui, kind, grid, groups.len(), |ui, i, cell| {
             let group = &groups[i];
             let key = group.songs.iter().find_map(|s| s.art.as_deref());
             let detail = match group.detail.as_str() {
@@ -205,8 +291,7 @@ impl RnrApp {
                 detail => detail.to_owned(),
             };
             let active = current == Some((group.title.as_str(), group.detail.as_str()));
-            let sense = Sense::click();
-            if media_row(ui, key, &group.title, &detail, "", active, sense, art, p).clicked() {
+            if media(ui, cell, key, &group.title, &detail, active, playing[i], art, p).clicked() {
                 open = Some(group.clone());
             }
         });
@@ -368,41 +453,52 @@ impl RnrApp {
         cards: &[(Option<&str>, &str, &str)],
         p: &Palette,
     ) -> Option<usize> {
-        const GAP: f32 = 14.0;
-        const CAPTION: f32 = 42.0;
-        let width = ui.available_width() - 12.0;
-        let columns = ((width + GAP) / (124.0 + GAP)).floor().max(2.0);
-        let cell = (width - GAP * (columns - 1.0)) / columns;
-        let columns = columns as usize;
+        let (columns, cell) = grid_cells(ui.available_width() - 12.0, 124.0);
         let mut clicked = None;
-        ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+        ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
         for (line, cards) in cards.chunks(columns).take(rows).enumerate() {
             ui.horizontal(|ui| {
                 for (i, (key, title, detail)) in cards.iter().enumerate() {
-                    let size = vec2(cell, cell + CAPTION);
-                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let cover = Rect::from_min_size(rect.min, vec2(cell, cell));
-                    paint_cover(ui, cover, *key, &mut self.art, p);
-                    if response.hovered() || response.has_focus() {
-                        let stroke = Stroke::new(2.0, p.accent);
-                        ui.painter().rect_stroke(cover, 6.0, stroke, egui::StrokeKind::Inside);
-                    }
-                    let top = cover.left_bottom() + vec2(0.0, 4.0);
-                    let above = Rect::from_min_size(top, vec2(cell, 20.0));
-                    text_in(ui, above, title, body(14.0), p.ink, Align::Min);
-                    let below = above.translate(vec2(0.0, 18.0));
-                    text_in(ui, below, detail, body(12.5), p.muted, Align::Min);
-                    describe(&response, title);
-                    if response.clicked() {
+                    if media_card(ui, cell, *key, title, detail, false, false, &mut self.art, p).clicked() {
                         clicked = Some(line * columns + i);
                     }
                 }
             });
         }
         clicked
+    }
+}
+
+/// Biblioteca en filas o en cuadrícula. `add` recibe el ancho de la tarjeta.
+fn media_list(
+    ui: &mut Ui,
+    id: &str,
+    grid: bool,
+    count: usize,
+    mut add: impl FnMut(&mut Ui, usize, Option<f32>),
+) {
+    if grid {
+        scroll_grid(ui, id, CARD, count, |ui, i, width| add(ui, i, Some(width)));
+    } else {
+        scroll_rows(ui, id, HEIGHT, count, |ui, i| add(ui, i, None));
+    }
+}
+
+/// Tarjeta de ese ancho, o una fila.
+fn media(
+    ui: &mut Ui,
+    cell: Option<f32>,
+    key: Option<&str>,
+    title: &str,
+    detail: &str,
+    active: bool,
+    playing: bool,
+    art: &mut ArtCache,
+    p: &Palette,
+) -> egui::Response {
+    match cell {
+        Some(width) => media_card(ui, width, key, title, detail, active, playing, art, p),
+        None => media_row(ui, key, title, detail, "", active, playing, Sense::click(), art, p),
     }
 }
 

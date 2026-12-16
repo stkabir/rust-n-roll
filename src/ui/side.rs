@@ -88,8 +88,14 @@ impl RnrApp {
                 self.queue.select(first + i);
                 self.play_current();
             }
-            Some(SongAction::Remove(i)) => self.queue.remove(first + i),
-            Some(SongAction::Move(from, to)) => self.queue.move_to(first + from, first + to),
+            Some(SongAction::Remove(i)) => {
+                self.queue.remove(first + i);
+                self.queue_changed();
+            }
+            Some(SongAction::Move(from, to)) => {
+                self.queue.move_to(first + from, first + to);
+                self.queue_changed();
+            }
             Some(action) => self.on_song(action, self.queue.upcoming().to_vec()),
             None => {}
         }
@@ -111,6 +117,7 @@ impl RnrApp {
         if menu_item(ui, "Vaciar lo que sigue", false, p) {
             let undo = Undo::Queue(self.queue.snapshot());
             self.queue.set_upcoming(Vec::new());
+            self.queue_changed();
             self.notify_undo(format!("Se quitaron {}.", song_count(count)), undo);
             ui.close();
         }

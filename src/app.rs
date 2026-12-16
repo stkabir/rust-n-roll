@@ -1,5 +1,6 @@
 //! Estado de la app y reproducción. La interfaz vive en `ui`.
 
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -18,6 +19,7 @@ use crate::eq::EQ_RANGE;
 use crate::library::{self, ScanEvent};
 use crate::playlist;
 use crate::presets::{self, PresetEntry};
+use crate::scene_shuffle::{SceneShuffle, SceneShuffleCfg};
 use crate::lyrics::Lyrics;
 use crate::queue::{Queue, Repeat, Snapshot};
 use crate::smtc::{Smtc, SmtcCommand};
@@ -41,6 +43,10 @@ const NEXT_LEAD: f32 = 15.0;
 const SEARCH_DELAY: Duration = Duration::from_millis(350);
 /// Lo que falta por sonar cuando Spotify avisa que terminó una canción.
 const SPOTIFY_TAIL: Duration = Duration::from_millis(350);
+/// Espera tras el último cambio a la cola antes de pasársela a Spotify.
+const QUEUE_SYNC_DELAY: Duration = Duration::from_millis(1000);
+/// Lo que tarda Veeet en guardar una escena, con margen.
+const SCENES_SAVE_WAIT: Duration = Duration::from_millis(1500);
 /// Lo que tarda en cambiar de tema.
 const THEME_FADE: f32 = 0.35;
 /// Canciones que recuerda el historial.
@@ -117,6 +123,17 @@ pub(crate) struct Opened {
     pub from: Page,
 }
 
+/// Lista de la barra lateral de donde salió la música que suena.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum PlayingFrom {
+    /// "Todas tus canciones".
+    All,
+    /// Una lista, por nombre.
+    Playlist(String),
+    /// Álbum, artista o carpeta: tipo, título y autor.
+    Group(&'static str, String, String),
+}
+
 pub(crate) enum Undo {
     Queue(Snapshot),
     Playlist(PathBuf, Vec<u8>),
@@ -143,7 +160,9 @@ pub struct RnrApp {
     pub(crate) visual: VisualCfg,
     pub(crate) active_preset_id: Option<String>,
     pub(crate) presets: Vec<PresetEntry>,
-    presets_root_cfg: Option<String>,
+    scene_shuffle: SceneShuffle,
+    pub(crate) shuffle_cfg: SceneShuffleCfg,
+    pub(crate) presets_root_cfg: Option<String>,
     scene_time: f32,
     /// Tamaño del área donde se pinta el visor.
     pub(crate) scene_rect: egui::Rect,
@@ -163,6 +182,8 @@ pub struct RnrApp {
     spotify_output: Option<Arc<SpotifyRing>>,
     /// Arranque pendiente, mientras termina de sonar la canción anterior.
     play_at: Option<Instant>,
+    /// Cambio a la cola que Spotify aún no conoce.
+    queue_edited: Option<Instant>,
     pub(crate) started_at: Option<Instant>,
     pub(crate) volume: f32,
     pub(crate) muted: bool,
@@ -190,7 +211,7 @@ pub struct RnrApp {
     pub(crate) albums: Vec<Group>,
     pub(crate) artists: Vec<Group>,
     pub(crate) folders: Vec<Group>,
-    /// Listas fijadas, por su identidad.
+    /// Listas fijadas, por su identidad; la más nueva al final.
     pins: Vec<String>,
     pub(crate) playlists: Vec<Playlist>,
     pub(crate) search: String,
@@ -198,6 +219,11 @@ pub struct RnrApp {
     pub(crate) found: Vec<Song>,
     pub(crate) found_split: usize,
     search_at: Option<Instant>,
+    /// Releer las escenas: Veeet pudo cambiarlas mientras la ventana no
+    /// tenía el foco.
+    rescan_at: Option<Instant>,
+    was_focused: bool,
+    veeet_exe: Option<String>,
 
     // Interfaz.
     pub(crate) art: ArtCache,
@@ -217,6 +243,8 @@ pub struct RnrApp {
     fullscreen_enlarged: bool,
     pub(crate) tab: Tab,
     pub(crate) opened: Option<Opened>,
+    /// `None` si la música no salió de una lista de la barra lateral.
+    pub(crate) playing_from: Option<PlayingFrom>,
     pub(crate) tracks: Tracks,
     pub(crate) sort: Sort,
     pub(crate) focus_search: bool,
@@ -238,6 +266,14 @@ pub struct RnrApp {
     pub(crate) mini_sidebar: bool,
     /// El título de la canción no se quita del visor.
     pub(crate) keep_title: bool,
+    /// La biblioteca de la columna izquierda se ve en cuadrícula.
+    pub(crate) grid_library: bool,
+    /// Las canciones de la página se ven en cuadrícula.
+    pub(crate) grid_songs: bool,
+    /// La letra ocupa toda la pantalla.
+    pub(crate) karaoke: bool,
+    /// En el karaoke, el visor ocupa todo el fondo.
+    pub(crate) karaoke_scene: bool,
     /// Última vez que el mouse se movió sobre el visor.
     pub(crate) scene_hover: Option<Instant>,
     /// Ancho elegido para las columnas izquierda y derecha.
@@ -329,6 +365,8 @@ impl RnrApp {
             visual,
             active_preset_id,
             presets,
+            scene_shuffle: SceneShuffle::new(),
+            shuffle_cfg: config.scene_shuffle.clone(),
             presets_root_cfg: config.presets_root,
             scene_time: 0.0,
             scene_rect: egui::Rect::ZERO,
@@ -342,6 +380,7 @@ impl RnrApp {
             wants_play: false,
             spotify_output: None,
             play_at: None,
+            queue_edited: None,
             started_at: None,
             volume: config.volume.clamp(0.0, 1.0),
             muted: false,
@@ -369,6 +408,9 @@ impl RnrApp {
             found: Vec::new(),
             found_split: 0,
             search_at: None,
+            rescan_at: None,
+            was_focused: true,
+            veeet_exe: config.veeet_exe.clone(),
             art: ArtCache::new(),
             avatar: Avatar::new(&cc.egui_ctx),
             logo: load_logo(&cc.egui_ctx),
@@ -382,6 +424,7 @@ impl RnrApp {
             fullscreen_enlarged: false,
             tab: Tab::Playlists,
             opened: None,
+            playing_from: None,
             tracks: Tracks::default(),
             sort: config.sort,
             focus_search: false,
@@ -398,6 +441,10 @@ impl RnrApp {
             sidebar_open: !config.hide_sidebar,
             mini_sidebar: config.mini_sidebar,
             keep_title: config.keep_title,
+            grid_library: config.grid_library,
+            grid_songs: config.grid_songs,
+            karaoke: false,
+            karaoke_scene: config.karaoke_scene,
             scene_hover: None,
             columns: config.columns,
             styled: None,
@@ -436,7 +483,10 @@ impl RnrApp {
 
     pub(crate) fn undo(&mut self, undo: Undo) {
         match undo {
-            Undo::Queue(snapshot) => self.queue.restore(snapshot),
+            Undo::Queue(snapshot) => {
+                self.queue.restore(snapshot);
+                self.queue_changed();
+            }
             Undo::Playlist(path, bytes) => {
                 if let Err(err) = write_file(&path, &bytes) {
                     self.notify(format!("No se pudo recuperar la lista: {err}"));
@@ -520,6 +570,9 @@ impl RnrApp {
 
         self.poll_scan();
         self.poll_spotify();
+        if self.queue_edited.is_some_and(|at| at.elapsed() >= QUEUE_SYNC_DELAY) {
+            self.sync_spotify_queue();
+        }
         self.poll_controls(ctx.pixels_per_point());
         self.art.poll(ctx);
         match self.avatar.poll(ctx) {
@@ -532,13 +585,22 @@ impl RnrApp {
         } else if self.playlists_dirty {
             self.rebuild_playlists();
         }
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            // Veeet guarda un segundo después del último cambio.
+            self.rescan_at = Some(now + SCENES_SAVE_WAIT);
+        }
+        self.was_focused = focused;
+        if self.rescan_at.is_some_and(|at| now >= at) {
+            self.rescan_at = None;
+            self.rescan_presets();
+        }
         if self.search_at.is_some_and(|at| now >= at) {
             self.search_at = None;
             self.spotify.search(self.search.trim().to_owned());
         }
 
         let settings = AnalysisSettings {
-            gain: self.visual.gain,
             spectrum_smoothing: self.visual.spectrum_smoothing,
             beat_sensitivity: self.visual.beat_sensitivity,
             motion_smoothing: self.visual.smoothing,
@@ -551,7 +613,14 @@ impl RnrApp {
             Live::default()
         };
         live.set(ctx);
-        self.scene_time += dt * self.visual.time_scale.clamp(0.0, 4.0);
+        let active = self.active_scene_id().unwrap_or_default();
+        let duration = self.shuffle_cfg.duration_for(&active);
+        let step = self.scene_shuffle.step(dt, &self.shuffle_cfg, duration, self.analysis.beat);
+        if step.switch {
+            self.shuffle_scene();
+        }
+        let scene_dt = dt * self.visual.time_scale.clamp(0.0, 4.0);
+        self.scene_time += scene_dt;
 
         let ppp = ctx.pixels_per_point();
         let size_px = self.scene_rect.size() * ppp;
@@ -564,15 +633,14 @@ impl RnrApp {
                 .callback_resources
                 .get_mut::<veeet::viz::render::WaveRenderer>()
         {
-            renderer.update_scene(
-                &self.analysis,
-                &self.visual,
-                size_px.x,
-                size_px.y,
-                self.scene_time,
-                ppp,
-                1.0,
-            );
+            let input = veeet::viz::SceneInput {
+                size_px: [size_px.x, size_px.y],
+                pixels_per_point: ppp,
+                time: self.scene_time,
+                dt: scene_dt,
+                fade: step.fade,
+            };
+            renderer.update_scene(&self.analysis, &self.visual, &input);
         }
 
         self.handle_keys(ctx);
@@ -588,6 +656,8 @@ impl RnrApp {
 
     /// Reemplaza la cola y reproduce desde `start`.
     pub(crate) fn play_list(&mut self, songs: Vec<Song>, start: usize) {
+        // Quien llama desde una lista de la barra lateral lo vuelve a poner.
+        self.playing_from = None;
         self.queue.play_from(songs, start);
         self.play_current();
     }
@@ -622,15 +692,8 @@ impl RnrApp {
             return true;
         };
         if song.is_spotify() {
-            let (uris, index) = self.queue.spotify_run();
-            let whole = uris.len() == self.queue.items().len();
-            let run = Run {
-                uris,
-                index,
-                repeat_all: whole && self.queue.repeat == Repeat::All,
-                repeat_one: self.queue.repeat == Repeat::One,
-            };
-            let Some(ring) = self.spotify.load(run) else {
+            self.queue_edited = None;
+            let Some(ring) = self.spotify.load(self.spotify_run(0, true)) else {
                 self.notify("No se pudo conectar con Spotify.".into());
                 return true;
             };
@@ -654,6 +717,56 @@ impl RnrApp {
         }
         self.song_started(song);
         true
+    }
+
+    /// Las canciones de Spotify de la cola alrededor de la actual.
+    fn spotify_run(&self, seek_ms: u32, start_playing: bool) -> Run {
+        let (uris, index) = self.queue.spotify_run();
+        let whole = uris.len() == self.queue.items().len();
+        Run {
+            uris,
+            index,
+            repeat_all: whole && self.queue.repeat == Repeat::All,
+            repeat_one: self.queue.repeat == Repeat::One,
+            shuffle: self.queue.shuffle(),
+            seek_ms,
+            start_playing,
+        }
+    }
+
+    /// Se quitó, movió o agregó algo en la cola. Spotify no deja editar la
+    /// suya, así que en un momento se le vuelve a cargar entera.
+    pub(crate) fn queue_changed(&mut self) {
+        if self.spotify.is_active() {
+            self.queue_edited = Some(Instant::now());
+        }
+    }
+
+    /// Le pasa a Spotify la cola como se ve, sin cortar la canción que suena.
+    /// Así no reproduce lo que se quitó, y los otros dispositivos ven la misma.
+    fn sync_spotify_queue(&mut self) {
+        self.queue_edited = None;
+        let current = self.queue.current().is_some_and(Song::is_spotify);
+        if !current || !self.wants_play || !self.spotify.is_active() || self.play_at.is_some() {
+            return;
+        }
+        let (uris, index) = self.queue.spotify_run();
+        if self.spotify.plays_run(&uris, index) {
+            return;
+        }
+        let playing = self.engine.as_ref().is_some_and(|e| !e.is_paused());
+        let run = self.spotify_run(self.spotify.position_ms, playing);
+        // Sigue la misma canción: Spotify solo cambia lo que viene después.
+        if uris.get(index).is_some_and(|uri| self.spotify.is_playing(uri)) && !self.spotify.loading {
+            self.spotify.requeue(run);
+            return;
+        }
+        if let (Some(ring), Some(engine)) = (self.spotify.load(run), &self.engine) {
+            connect_output(engine, &mut self.spotify_output, ring);
+            if !playing {
+                engine.pause();
+            }
+        }
     }
 
     /// Abre con tiempo el archivo que sigue, para pasar a él sin pausa, y
@@ -745,6 +858,10 @@ impl RnrApp {
     /// Suena una canción de Spotify: la que pidió la app, la siguiente, o una
     /// elegida en otro dispositivo.
     fn on_spotify_playing(&mut self, song: Song) {
+        // Llegó junto con el fin de la anterior y la app ya pidió otra.
+        if !self.spotify.is_playing(&song.id) {
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -758,6 +875,8 @@ impl RnrApp {
         }
         self.file_duration = None;
         if !self.queue.select_id(&song.id) {
+            // La eligieron en otro dispositivo: ya no sale de una lista de aquí.
+            self.playing_from = None;
             self.queue.play_from(vec![song.clone()], 0);
         }
         self.song_started(self.queue.current().cloned().unwrap_or(song));
@@ -765,9 +884,22 @@ impl RnrApp {
 
     /// La canción terminó: seguir con la que toque.
     fn advance(&mut self) {
+        if self.queue_edited.take().is_some() {
+            // Spotify sigue con su lista vieja: elegir aquí la que toca.
+            match self.queue.next(true) {
+                Some(_) => self.play_or_skip(),
+                None => self.finish(),
+            }
+            return;
+        }
         let was_spotify = self.spotify.is_active();
-        if was_spotify && self.spotify.continues_with(self.queue.peek(true)) {
-            // El reproductor ya va por ella.
+        let next = self.queue.peek(true);
+        // El reproductor ya va por ella, o ya la está tocando: su aviso llegó
+        // en la misma tanda que el fin de la anterior y la selecciona.
+        if was_spotify
+            && (self.spotify.continues_with(next)
+                || next.is_some_and(|song| self.spotify.is_playing(&song.id)))
+        {
             return;
         }
         // Si el reproductor sigue con otra cosa, hay que ganarle.
@@ -787,6 +919,11 @@ impl RnrApp {
         if let Some((smtc, _)) = &self.smtc {
             smtc.clear();
         }
+    }
+
+    /// Hay una canción en curso, aunque esté en pausa.
+    pub(crate) fn wants_play(&self) -> bool {
+        self.wants_play
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -839,6 +976,9 @@ impl RnrApp {
     }
 
     pub(crate) fn skip_next(&mut self) {
+        if self.queue_edited.is_some() {
+            self.sync_spotify_queue();
+        }
         if self.spotify.is_following() {
             self.spotify.next();
         } else if self.queue.next(false).is_some() {
@@ -848,6 +988,9 @@ impl RnrApp {
 
     /// Vuelve al inicio de la canción; si va empezando, pasa a la anterior.
     pub(crate) fn skip_prev(&mut self) {
+        if self.queue_edited.is_some() {
+            self.sync_spotify_queue();
+        }
         if self.spotify.is_following() {
             self.spotify.previous();
         } else if self.position_secs() > 3.0 {
@@ -864,6 +1007,7 @@ impl RnrApp {
             self.spotify.set_shuffle(on);
         } else {
             self.queue.set_shuffle(on);
+            self.queue_changed();
         }
     }
 
@@ -931,8 +1075,16 @@ impl RnrApp {
                         self.queue.set_upcoming(songs);
                     }
                 }
-                // El orden nuevo llega aparte, en `Upcoming`.
-                Update::Shuffle(on) => self.queue.set_shuffle(on),
+                // Siguiendo a otro dispositivo, el orden nuevo llega en `Upcoming`.
+                Update::Shuffle(on) if self.spotify.is_following() => self.queue.set_shuffle(on),
+                // Lo cambiaron en otro dispositivo, pero la lista es de la app:
+                // la revuelve aquí y se la pasa a Spotify con el orden nuevo.
+                Update::Shuffle(on) => {
+                    if self.queue.shuffle() != on {
+                        self.queue.set_shuffle(on);
+                        self.sync_spotify_queue();
+                    }
+                }
                 Update::Repeat { all, one } => {
                     self.queue.repeat = match (all, one) {
                         (_, true) => Repeat::One,
@@ -1020,6 +1172,7 @@ impl RnrApp {
 
     pub(crate) fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
         self.fullscreen = on;
+        self.karaoke = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
         if on {
             self.fullscreen_enlarged = !self.scene_big;
@@ -1027,6 +1180,14 @@ impl RnrApp {
         } else if std::mem::take(&mut self.fullscreen_enlarged) {
             self.shrink_scene();
         }
+    }
+
+    /// El karaoke siempre va en pantalla completa.
+    pub(crate) fn set_karaoke(&mut self, ctx: &egui::Context, on: bool) {
+        if self.fullscreen != on {
+            self.set_fullscreen(ctx, on);
+        }
+        self.karaoke = on;
     }
 
     /// Deja solo el visor, cerrando las columnas.
@@ -1040,6 +1201,7 @@ impl RnrApp {
 
     /// Vuelve a mostrar la página, con las columnas que había.
     pub(crate) fn show_content(&mut self) {
+        self.karaoke = false;
         self.page_hidden = false;
         self.shrink_scene();
         // En ventanas angostas, la cola ocupa el lugar de la página.
@@ -1102,6 +1264,9 @@ impl RnrApp {
         if pressed(Key::B) {
             self.skip_prev();
         }
+        if pressed(Key::K) {
+            self.set_karaoke(ctx, !self.karaoke);
+        }
         if pressed(Key::M) {
             self.muted = !self.muted;
         }
@@ -1124,6 +1289,7 @@ impl RnrApp {
         } else if self.wants_play {
             self.notify(format!("{} en la cola.", song_count(songs.len())));
             self.queue.add(songs);
+            self.queue_changed();
         } else {
             self.play_list(songs, 0);
         }
@@ -1172,7 +1338,10 @@ impl RnrApp {
             .map(|path| Playlist {
                 name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
                 author: "En este equipo".into(),
-                art: None,
+                // La de su primera canción que tenga.
+                art: playlist::load(&path)
+                    .ok()
+                    .and_then(|songs| songs.into_iter().find_map(|s| s.art)),
                 source: PlaylistSource::File(path),
             });
         self.playlists = remote.chain(files).collect();
@@ -1186,8 +1355,7 @@ impl RnrApp {
             };
             self.playlists.insert(0, liked);
         }
-        // Las fijadas primero; las demás conservan su orden.
-        self.playlists.sort_by_key(|p| !self.pins.contains(&p.source.id()));
+        self.playlists.sort_by_cached_key(|p| pin_order(&self.pins, &p.source.id()));
         // Las favoritas abiertas siguen los cambios del corazón.
         if let Some(opened) = &mut self.opened
             && matches!(opened.source, Some(PlaylistSource::Liked))
@@ -1533,13 +1701,121 @@ impl RnrApp {
     pub(crate) fn apply_preset(&mut self, entry: PresetEntry) {
         self.visual = entry.cfg;
         self.active_preset_id = Some(entry.id);
+        // Elegida a mano: el aleatorio cuenta desde ya.
+        self.scene_shuffle.restart();
         self.save_config();
+    }
+
+    /// La escena que se ve; sin elección guardada, la primera.
+    pub(crate) fn active_scene_id(&self) -> Option<String> {
+        self.active_preset_id.clone().or_else(|| self.presets.first().map(|e| e.id.clone()))
+    }
+
+    /// Enciende o apaga las escenas aleatorias.
+    pub(crate) fn set_scene_shuffle(&mut self, on: bool) {
+        self.shuffle_cfg.enabled = on;
+        self.scene_shuffle.restart();
+        self.save_config();
+    }
+
+    /// Pasa ya a otra escena del aleatorio, con su fundido.
+    pub(crate) fn next_scene(&mut self) {
+        self.scene_shuffle.skip();
+    }
+
+    /// Pone otra de las escenas que entran en el aleatorio. No guarda la
+    /// config: cambia seguido y la elegida a mano es la que se recuerda.
+    fn shuffle_scene(&mut self) {
+        let current = self.active_scene_id().unwrap_or_default();
+        let ids: Vec<&str> = self.presets.iter().map(|e| e.id.as_str()).collect();
+        let candidates = self.shuffle_cfg.candidates(&ids);
+        let Some(id) = self.scene_shuffle.pick(&candidates, &current).map(str::to_owned) else {
+            return;
+        };
+        if let Some(entry) = self.presets.iter().find(|e| e.id == id) {
+            self.visual = entry.cfg.clone();
+            self.active_preset_id = Some(id);
+        }
+    }
+
+    /// Carpeta de escenas en uso.
+    pub(crate) fn presets_root(&self) -> std::path::PathBuf {
+        crate::config::presets_root_opt(self.presets_root_cfg.as_ref())
     }
 
     /// Vuelve a leer la carpeta compartida con Veeet.
     pub(crate) fn rescan_presets(&mut self) {
-        let root = crate::config::presets_root_opt(self.presets_root_cfg.as_ref());
-        self.presets = presets::scan(&root);
+        self.presets = presets::scan(&self.presets_root());
+        // La escena que se ve también pudo cambiar.
+        if let Some(id) = &self.active_preset_id
+            && let Some(entry) = self.presets.iter().find(|entry| entry.id == *id)
+        {
+            self.visual = entry.cfg.clone();
+        }
+    }
+
+    /// Abre Veeet en la escena que se ve, para editarla ahí.
+    pub(crate) fn open_in_veeet(&mut self) {
+        let Some(exe) = self.find_veeet() else {
+            self.notify("Descarga Veeet en veeet.staytruemx.com para editar escenas.".into());
+            return;
+        };
+        let mut command = std::process::Command::new(&exe);
+        if let Some(id) = self.active_scene_id() {
+            command.env("VEEET_PRESET", id);
+        }
+        if let Err(err) = command.spawn() {
+            self.notify(format!("No se pudo abrir Veeet: {err}"));
+            // Quizá se movió: la próxima vez se vuelve a buscar.
+            self.veeet_exe = None;
+            self.save_config();
+        }
+    }
+
+    /// El ejecutable de Veeet: el recordado, uno junto a esta app o en el
+    /// PATH, o el que elija el usuario.
+    fn find_veeet(&mut self) -> Option<PathBuf> {
+        if let Some(path) = self.veeet_exe.as_ref().map(PathBuf::from)
+            && path.is_file()
+        {
+            return Some(path);
+        }
+        let names = ["Veeet-x64.exe", "veeet.exe"];
+        let here = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+        let path_dirs = std::env::var_os("PATH")
+            .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let found = here
+            .into_iter()
+            .chain(path_dirs)
+            .flat_map(|dir| names.map(|name| dir.join(name)))
+            .find(|path| path.is_file())
+            .or_else(|| {
+                rfd::FileDialog::new()
+                    .set_title("¿Dónde está Veeet?")
+                    .add_filter("Veeet", &["exe"])
+                    .pick_file()
+            })?;
+        self.veeet_exe = Some(found.to_string_lossy().into_owned());
+        self.save_config();
+        Some(found)
+    }
+
+    /// Lee las escenas de otra carpeta, o de la de Veeet con `None`.
+    pub(crate) fn set_presets_root(&mut self, root: Option<String>) {
+        self.presets_root_cfg = root;
+        self.rescan_presets();
+        self.save_config();
+    }
+
+    /// Abre la carpeta de escenas en el Explorador, creándola si no existe.
+    pub(crate) fn open_presets_root(&mut self) {
+        let root = self.presets_root();
+        let opened = std::fs::create_dir_all(&root)
+            .and_then(|()| std::process::Command::new("explorer").arg(&root).spawn().map(drop));
+        if let Err(err) = opened {
+            self.notify(format!("No se pudo abrir {}: {err}", root.display()));
+        }
     }
 
     /// Recuerda la cola y la canción actual para la próxima vez.
@@ -1568,6 +1844,11 @@ impl RnrApp {
             damaged: false,
             mini_sidebar: self.mini_sidebar,
             keep_title: self.keep_title,
+            scene_shuffle: self.shuffle_cfg.clone(),
+            veeet_exe: self.veeet_exe.clone(),
+            grid_library: self.grid_library,
+            grid_songs: self.grid_songs,
+            karaoke_scene: self.karaoke_scene,
             hide_sidebar: !(self.sidebar_open || self.columns_before.0),
             columns: self.columns,
             sort: self.sort,
@@ -1654,6 +1935,12 @@ fn playlist_file(name: &str) -> Option<(String, PathBuf)> {
     (!name.is_empty()).then_some((name, path))
 }
 
+/// Las fijadas van primero, empezando por la más nueva; las demás conservan su
+/// orden.
+fn pin_order(pins: &[String], id: &str) -> Reverse<Option<usize>> {
+    Reverse(pins.iter().position(|pin| pin == id))
+}
+
 fn is_playlist(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
@@ -1664,5 +1951,18 @@ pub(crate) fn song_count(count: usize) -> String {
         1 => "1 canción".into(),
         n if n >= 1000 => format!("{},{:03} canciones", n / 1000, n % 1000),
         n => format!("{n} canciones"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_pin_goes_first() {
+        let pins = ["b".to_owned(), "d".to_owned()];
+        let mut lists = ["a", "b", "c", "d"];
+        lists.sort_by_key(|id| pin_order(&pins, id));
+        assert_eq!(lists, ["d", "b", "a", "c"]);
     }
 }

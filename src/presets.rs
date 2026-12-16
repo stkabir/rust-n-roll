@@ -3,8 +3,7 @@
 
 use std::path::Path;
 
-use veeet::config::Config;
-use veeet::viz::preset::{read_preset, Preset, PresetStore};
+use veeet::viz::preset::{list, read_preset, Preset};
 use veeet::viz::VisualCfg;
 
 #[derive(Clone, Debug)]
@@ -23,8 +22,7 @@ impl From<Preset> for PresetEntry {
 /// Las de fábrica, las del usuario y las importadas, en el orden de Veeet. La
 /// lista la arma Veeet: en su carpeta quedan archivos de escenas retiradas.
 pub fn scan(root: &Path) -> Vec<PresetEntry> {
-    let store = PresetStore::open(root.to_path_buf(), &mut Config::default());
-    store.entries().iter().map(|entry| entry.preset.clone().into()).collect()
+    list(root).into_iter().map(|entry| entry.preset.into()).collect()
 }
 
 /// Lee un `.veeet.toml` arrastrado a la ventana.
@@ -52,12 +50,12 @@ mod tests {
         };
         write("hurricane", "Huracán");
         write("spiral", "Espiral");
-        write("sphere", "Esfera");
+        write("sphere_bubble", "Esfera");
 
         let scenes = scan(&root);
-        assert_eq!(scenes.len(), 15);
+        assert_eq!(scenes.len(), 21);
         assert!(!scenes.iter().any(|s| s.name == "Huracán" || s.name == "Espiral"));
-        let sphere = scenes.iter().find(|s| s.name == "Esfera").unwrap();
+        let sphere = scenes.iter().find(|s| s.name == "Esfera burbuja").unwrap();
         assert_eq!(sphere.cfg.exposure, 2.5);
         let _ = std::fs::remove_dir_all(&root);
     }

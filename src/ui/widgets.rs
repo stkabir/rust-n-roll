@@ -4,6 +4,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Color32, FontId, Id, Painter, Popup, Pos2, Rect, Response, Sense, Shape, Stroke,
     Ui, WidgetInfo, Role,
 };
+use eframe::egui::containers::menu::{MenuConfig, SubMenu, SubMenuButton};
 
 use super::theme::{body, visuals, Palette};
 
@@ -48,6 +49,8 @@ pub enum Icon {
     Palette,
     Equalizer,
     Settings,
+    Grid,
+    Rows,
 }
 
 pub fn paint_icon(painter: &Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -270,6 +273,18 @@ pub fn paint_icon_scaled(painter: &Painter, c: Pos2, icon: Icon, color: Color32,
             painter.add(Shape::closed_line(points.collect(), stroke));
             painter.circle_stroke(c, 2.6 * scale, stroke);
         }
+        Icon::Grid => {
+            for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
+                let cell = Rect::from_center_size(at(x, y), scale * vec2(5.5, 5.5));
+                painter.rect_stroke(cell, scale, stroke, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Rows => {
+            for y in [-5.5, 0.0, 5.5] {
+                painter.circle_filled(at(-6.5, y), 1.4 * scale, color);
+                line(&[(-3.0, y), (7.5, y)]);
+            }
+        }
         Icon::Fullscreen => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 line(&[(2.5 * x, 7.0 * y), (7.0 * x, 7.0 * y), (7.0 * x, 2.5 * y)]);
@@ -479,6 +494,15 @@ pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: 
     response
 }
 
+/// Botón que cambia entre filas y cuadrícula. Devuelve si se usó.
+pub fn grid_toggle(ui: &mut Ui, grid: &mut bool, p: &Palette) -> bool {
+    let (icon, label) =
+        if *grid { (Icon::Rows, "Ver en filas") } else { (Icon::Grid, "Ver en cuadrícula") };
+    let clicked = icon_button(ui, icon, label, false, p).clicked();
+    *grid ^= clicked;
+    clicked
+}
+
 /// Acción secundaria de una fila, visible al señalarla, a `inset` de su borde.
 pub fn row_action(
     ui: &Ui,
@@ -488,10 +512,21 @@ pub fn row_action(
     label: &str,
     p: &Palette,
 ) -> bool {
+    action_at(ui, row, row.rect.right_center() - vec2(inset, 0.0), icon, label, p)
+}
+
+/// Lo mismo, en cualquier punto de una fila o tarjeta.
+pub fn action_at(
+    ui: &Ui,
+    row: &Response,
+    center: Pos2,
+    icon: Icon,
+    label: &str,
+    p: &Palette,
+) -> bool {
     if !row.contains_pointer() {
         return false;
     }
-    let center = row.rect.right_center() - vec2(inset, 0.0);
     let rect = Rect::from_center_size(center, vec2(30.0, 30.0));
     let response = ui.interact(rect, row.id.with(label), Sense::click());
     // Tapa el texto que quede debajo.
@@ -522,6 +557,39 @@ pub fn scroll_rows(
     });
 }
 
+/// Separación entre tarjetas, y alto de sus dos líneas de texto.
+pub const CARD_GAP: f32 = 12.0;
+pub const CAPTION: f32 = 42.0;
+
+/// Columnas que caben en ese ancho, de `min` o más, y lo que mide cada una.
+pub fn grid_cells(width: f32, min: f32) -> (usize, f32) {
+    let columns = ((width + CARD_GAP) / (min + CARD_GAP)).floor().max(2.0);
+    (columns as usize, (width - CARD_GAP * (columns - 1.0)) / columns)
+}
+
+/// Cuadrícula larga de tarjetas: solo dibuja las visibles. `add_card` recibe el
+/// índice y el ancho de la tarjeta.
+pub fn scroll_grid(
+    ui: &mut Ui,
+    id: &str,
+    min: f32,
+    count: usize,
+    mut add_card: impl FnMut(&mut Ui, usize, f32),
+) {
+    // Lugar para la barra de desplazamiento.
+    let (columns, cell) = grid_cells(ui.available_width() - 12.0, min);
+    let height = cell + CAPTION + CARD_GAP;
+    scroll_rows(ui, &format!("{id}-grid"), height, count.div_ceil(columns), |ui, row| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            ui.set_height(height);
+            for i in (row * columns..count).take(columns) {
+                add_card(ui, i, cell);
+            }
+        });
+    });
+}
+
 /// Aire entre el borde de un menú y sus opciones. El redondeo de las opciones
 /// es el del menú menos este margen, para que las curvas sean paralelas.
 const MENU_MARGIN: u8 = 6;
@@ -537,12 +605,7 @@ pub fn menu(popup: Popup, width: f32, p: &Palette, add: impl FnOnce(&mut Ui)) {
         .stroke(Stroke::new(1.0, p.line))
         .corner_radius(MENU_RADIUS)
         .inner_margin(MENU_MARGIN as i8)
-        .shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 16,
-            spread: 0,
-            color: p.track.gamma_multiply(0.35),
-        });
+        .shadow(menu_shadow(p));
     popup.frame(frame).show(|ui| {
         ui.set_width(width);
         // El menú usa los colores de la zona que lo abrió.
@@ -554,6 +617,10 @@ pub fn menu(popup: Popup, width: f32, p: &Palette, add: impl FnOnce(&mut Ui)) {
         }
         add(ui);
     });
+}
+
+fn menu_shadow(p: &Palette) -> egui::Shadow {
+    egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: p.track.gamma_multiply(0.35) }
 }
 
 /// Opción de un menú. La elegida lleva el color de lo activo y una marca.
@@ -574,6 +641,51 @@ pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool 
     text_in(ui, text, label, body(13.5), color, Align::Min);
     describe(&response, label);
     response.clicked()
+}
+
+/// Opción que abre otro menú a un lado. Va marcada si algo de dentro está
+/// activo.
+pub fn menu_group(
+    ui: &mut Ui,
+    label: &str,
+    has_active: bool,
+    p: &Palette,
+    add: impl FnOnce(&mut Ui),
+) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    // El submenú se pinta aparte y no hereda el estilo del menú.
+    let mut menu_visuals = visuals(p);
+    menu_visuals.popup_shadow = menu_shadow(p);
+    let widgets = &mut menu_visuals.widgets;
+    for state in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+        state.corner_radius = ITEM_RADIUS.into();
+    }
+    let style = move |style: &mut egui::Style| {
+        style.visuals = menu_visuals.clone();
+        style.spacing.menu_margin = egui::Margin::same(MENU_MARGIN as i8);
+        style.spacing.item_spacing = vec2(6.0, 2.0);
+    };
+    // Sigue abierto al elegir, igual que el menú del que sale.
+    let config = MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .style(egui::style::StyleModifier::new(style));
+    let open = SubMenu::new()
+        .config(config)
+        .show(ui, &response, |ui| {
+            ui.set_width(150.0);
+            add(ui);
+        })
+        .is_some();
+    if open || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, ITEM_RADIUS, p.raised);
+    }
+    let color = if has_active { p.mark } else { p.ink };
+    let text = rect.shrink2(vec2(ITEM_INDENT, 0.0));
+    text_in(ui, text, label, body(13.5), color, Align::Min);
+    let arrow = Rect::from_center_size(text.right_center() - vec2(6.0, 0.0), vec2(14.0, 14.0));
+    ui.painter().add(SubMenuButton::arrow_shape(arrow, color));
+    describe(&response, label);
 }
 
 pub fn menu_line(ui: &mut Ui, p: &Palette) {

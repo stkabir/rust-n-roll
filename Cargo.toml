@@ -29,7 +29,8 @@ tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 toml = "1"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
-veeet = { path = "../music-player" }
+# Solo el núcleo de Veeet (análisis, render y escenas), sin su editor.
+veeet = { path = "../music-player", default-features = false }
 webbrowser = "1"
 windows = { version = "0.62", features = [
     "Foundation",
@@ -48,6 +49,10 @@ windows = { version = "0.62", features = [
 ] }
 winit = "0.30"
 pollster = "0.3"
+
+[patch.crates-io]
+# Arreglos para el control desde el celular; ver los comentarios "rust-n-roll".
+librespot-connect = { path = "vendor/librespot-connect" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

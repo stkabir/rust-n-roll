@@ -5,17 +5,25 @@ use eframe::egui::{
     self, pos2, vec2, Align, Layout, Popup, PopupCloseBehavior, Rect, Sense, Shape, Stroke, Ui, UiBuilder,
 };
 
-use super::songs::{drag_song, paint_art, paint_media, song_actions, Place, SongAction, HEIGHT};
+use super::songs::{
+    card_actions, drag_song, media_card, paint_art, paint_media, song_actions, Place, SongAction, HEIGHT,
+};
 use super::theme::{body, display, Palette};
-use super::widgets::{describe, empty, fmt_time, icon_button, menu, menu_item, menu_line, play_button, text_in, Icon};
+use super::widgets::{
+    describe, empty, fmt_time, grid_cells, grid_toggle, icon_button, menu, menu_item, menu_line, play_button,
+    text_in, Icon, CAPTION, CARD_GAP,
+};
 use crate::app::{song_count, Page, PlaylistSource, RnrApp};
 use crate::song::{Song, SortKey, UNKNOWN};
 
 const COVER: f32 = 104.0;
 const CONTROLS: f32 = 44.0;
 const HEADINGS: f32 = 34.0;
-/// Encabezado completo, que se desplaza junto con las canciones.
-const HEADER: f32 = COVER + 18.0 + HEADINGS;
+/// Encabezado, que se desplaza junto con las canciones. En filas lleva además
+/// los nombres de las columnas.
+const HEADER: f32 = COVER + 18.0;
+/// Ancho mínimo de las tarjetas.
+const CARD: f32 = 124.0;
 /// Por debajo de este ancho no se muestra el álbum.
 const WITH_ALBUM: f32 = 560.0;
 
@@ -143,14 +151,18 @@ impl RnrApp {
         let count = self.tracks.songs.len();
         let current = self.current_id();
         ui.spacing_mut().item_spacing.y = 2.0;
-        let step = HEIGHT + 2.0;
+        let grid = self.grid_songs;
+        let (columns, cell) =
+            if grid { grid_cells(ui.available_width() - 12.0, CARD) } else { (1, 0.0) };
+        let step = if grid { cell + CAPTION + CARD_GAP } else { HEIGHT + 2.0 };
+        let top_height = if grid { HEADER } else { HEADER + HEADINGS };
         egui::ScrollArea::vertical()
-            .id_salt(("tracks", header.kind, &header.title))
+            .id_salt(("tracks", header.kind, &header.title, grid))
             .auto_shrink(false)
             .show_viewport(ui, |ui, view| {
-                ui.set_height(HEADER + (count as f32 * step).max(80.0));
+                ui.set_height(top_height + (count.div_ceil(columns) as f32 * step).max(80.0));
                 let full = ui.max_rect();
-                let top = full.with_max_y(full.top() + HEADER);
+                let top = full.with_max_y(full.top() + top_height);
                 ui.scope_builder(UiBuilder::new().id_salt("header").max_rect(top), |ui| {
                     if let Some(chosen) = self.draw_header(ui, top, &header, &mut back, p) {
                         action = Some(chosen);
@@ -168,9 +180,16 @@ impl RnrApp {
                     });
                     return;
                 }
-                let first = ((view.top() - HEADER) / step).floor().max(0.0) as usize;
-                let last = ((view.bottom() - HEADER) / step).ceil().max(0.0) as usize;
+                let first = ((view.top() - top_height) / step).floor().max(0.0) as usize;
+                let last = ((view.bottom() - top_height) / step).ceil().max(0.0) as usize;
                 let rows = below.with_min_y(below.top() + first as f32 * step);
+                if grid {
+                    let range = first * columns..(last * columns).min(count);
+                    if let Some(chosen) = self.draw_track_cards(ui, rows, range, columns, cell, place, p) {
+                        action = Some(chosen);
+                    }
+                    return;
+                }
                 ui.scope_builder(UiBuilder::new().id_salt("rows").max_rect(rows), |ui| {
                     ui.skip_ahead_auto_ids(first);
                     for i in first..last.min(count) {
@@ -190,13 +209,50 @@ impl RnrApp {
                 let song = self.tracks.songs[from].clone();
                 self.move_in_playlist(path, &song, from, to);
             }
-            (Some(action), _) => self.on_song(action, self.tracks.songs.clone()),
+            (Some(action), _) => {
+                let play = matches!(action, SongAction::Play(_));
+                self.on_song(action, self.tracks.songs.clone());
+                if play {
+                    self.playing_from = self.shown_list();
+                }
+            }
             (None, _) => {}
         }
         // Al final: cambiar de página vacía la lista que se estaba dibujando.
         if back {
             self.show_tracks(header.from);
         }
+    }
+
+    /// Tarjetas de esas canciones, desde la esquina de `area`.
+    fn draw_track_cards(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        range: std::ops::Range<usize>,
+        columns: usize,
+        cell: f32,
+        place: Place,
+        p: &Palette,
+    ) -> Option<SongAction> {
+        let current = self.current_id();
+        let mut action = None;
+        let first = range.start;
+        for i in range {
+            let (column, line) = ((i - first) % columns, (i - first) / columns);
+            let step = vec2(cell + CARD_GAP, cell + CAPTION + CARD_GAP);
+            let corner = area.min + vec2(column as f32, line as f32) * step;
+            let card = Rect::from_min_size(corner, vec2(cell, cell + CAPTION));
+            let song = &self.tracks.songs[i];
+            let playing = current.as_ref() == Some(&song.id);
+            let chosen = ui.scope_builder(UiBuilder::new().id_salt(("card", i)).max_rect(card), |ui| {
+                let (key, artist) = (song.art.as_deref(), song.artist_label());
+                let response = media_card(ui, cell, key, &song.title, artist, playing, playing, &mut self.art, p);
+                card_actions(ui, &response, song, i, place, p)
+            });
+            action = chosen.inner.or(action);
+        }
+        action
     }
 
     fn draw_track_row(
@@ -224,7 +280,7 @@ impl RnrApp {
         text_in(ui, columns.number, &(i + 1).to_string(), body(13.0), color, Align::Center);
         let key = song.art.as_deref();
         let (title, artist) = (&song.title, song.artist_label());
-        paint_media(ui, columns.title, key, title, artist, playing, &mut self.art, p);
+        paint_media(ui, columns.title, key, title, artist, playing, playing, &mut self.art, p);
         if let Some(album) = columns.album.filter(|_| song.album != UNKNOWN) {
             text_in(ui, album, &song.album, body(13.0), p.muted, Align::Min);
         }
@@ -298,7 +354,9 @@ impl RnrApp {
             .max_rect(controls)
             .layout(Layout::left_to_right(Align::Center));
         ui.scope_builder(row, |ui| action = self.draw_list_controls(ui, header, p));
-        self.draw_headings(ui, rect.with_min_y(rect.bottom() - HEADINGS), p);
+        if !self.grid_songs {
+            self.draw_headings(ui, rect.with_min_y(rect.bottom() - HEADINGS), p);
+        }
         action
     }
 
@@ -347,7 +405,7 @@ impl RnrApp {
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let width = (ui.available_width() - 110.0).clamp(60.0, 190.0);
+            let width = (ui.available_width() - 150.0).clamp(60.0, 190.0);
             let field = egui::TextEdit::singleline(&mut self.tracks.filter)
                 .hint_text("Filtrar")
                 .margin(egui::Margin::symmetric(12, 6))
@@ -357,6 +415,9 @@ impl RnrApp {
             }
             let sort = ui.button("Ordenar");
             menu(Popup::menu(&sort).gap(4.0), 180.0, p, |ui| self.draw_sort_menu(ui, p));
+            if grid_toggle(ui, &mut self.grid_songs, p) {
+                self.save_config();
+            }
         });
         action
     }

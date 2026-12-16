@@ -71,6 +71,16 @@ pub struct Config {
     pub mini_sidebar: bool,
     /// El título de la canción no se quita del visor.
     pub keep_title: bool,
+    /// El visor cambia de escena solo.
+    pub scene_shuffle: crate::scene_shuffle::SceneShuffleCfg,
+    /// Dónde está Veeet, para abrirlo desde el menú de escenas.
+    pub veeet_exe: Option<String>,
+    /// La biblioteca de la columna izquierda se ve en cuadrícula.
+    pub grid_library: bool,
+    /// Las canciones de la página se ven en cuadrícula.
+    pub grid_songs: bool,
+    /// En el karaoke, el visor ocupa todo el fondo.
+    pub karaoke_scene: bool,
     /// Ancho de las columnas izquierda y derecha.
     pub columns: [f32; 2],
     /// La interfaz se mueve con la música.
@@ -104,6 +114,11 @@ impl Default for Config {
             hide_sidebar: false,
             mini_sidebar: false,
             keep_title: false,
+            scene_shuffle: Default::default(),
+            veeet_exe: None,
+            grid_library: false,
+            grid_songs: false,
+            karaoke_scene: true,
             columns: [250.0, 310.0],
             animate: true,
             colors: Colors::default(),

@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use super::theme::{body, Palette};
 use super::widgets::{
-    describe, fmt_time, menu, menu_item, menu_line, menu_note, paint_icon_scaled, paint_playing, row_action, scroll_rows, text_in, Icon,
+    action_at, describe, fmt_time, menu, menu_item, menu_line, menu_note, paint_icon_scaled, paint_playing, row_action, scroll_rows, text_in, Icon, CAPTION,
 };
 use crate::app::{song_count, RnrApp};
 use crate::art::ArtCache;
@@ -68,7 +68,8 @@ pub fn song_list(ui: &mut Ui, list: SongList, art: &mut ArtCache, p: &Palette) -
         let end = if song.duration > 0.0 { fmt_time(song.duration) } else { String::new() };
         let sense = if list.queue { Sense::click_and_drag() } else { Sense::click() };
         let key = song.art.as_deref();
-        let response = media_row(ui, key, &song.title, song.artist_label(), &end, current, sense, art, p);
+        let (title, artist) = (&song.title, song.artist_label());
+        let response = media_row(ui, key, title, artist, &end, current, current, sense, art, p);
 
         let place = if list.queue { Place::Queue } else { Place::Library };
         if let Some(chosen) = song_actions(ui, &response, song, i, place, p) {
@@ -110,12 +111,38 @@ pub fn song_actions(
     let queue = place == Place::Queue;
     let (icon, label) =
         if queue { (Icon::Close, "Quitar de la cola") } else { (Icon::Plus, "Agregar a la cola") };
-    let mut action = None;
+    let action = song_click(response, song, i, place, p);
     if row_action(ui, response, 82.0, icon, label, p) {
-        action = Some(if queue { SongAction::Remove(i) } else { SongAction::Add(i) });
-    } else if response.clicked() {
-        action = Some(SongAction::Play(i));
+        return Some(if queue { SongAction::Remove(i) } else { SongAction::Add(i) });
     }
+    action
+}
+
+/// Clic, botón y menú contextual de una canción en cuadrícula.
+pub fn card_actions(
+    ui: &Ui,
+    response: &Response,
+    song: &Song,
+    i: usize,
+    place: Place,
+    p: &Palette,
+) -> Option<SongAction> {
+    let action = song_click(response, song, i, place, p);
+    let corner = response.rect.right_top() + vec2(-21.0, 21.0);
+    if action_at(ui, response, corner, Icon::Plus, "Agregar a la cola", p) {
+        return Some(SongAction::Add(i));
+    }
+    action
+}
+
+fn song_click(
+    response: &Response,
+    song: &Song,
+    i: usize,
+    place: Place,
+    p: &Palette,
+) -> Option<SongAction> {
+    let mut action = response.clicked().then_some(SongAction::Play(i));
     menu(Popup::context_menu(response), 190.0, p, |ui| {
         if let Some(chosen) = song_menu(ui, song, i, place, p) {
             action = Some(chosen);
@@ -166,6 +193,7 @@ pub fn media_row(
     detail: &str,
     end: &str,
     current: bool,
+    playing: bool,
     sense: Sense,
     art: &mut ArtCache,
     p: &Palette,
@@ -187,12 +215,47 @@ pub fn media_row(
         text_in(ui, end_rect, end, body(13.0), p.muted, Align::Max);
         content.max.x -= 56.0;
     }
-    paint_media(ui, content, art_key, title, detail, current, art, p);
+    paint_media(ui, content, art_key, title, detail, current, playing, art, p);
     describe(&response, title);
     response
 }
 
-/// Portada y dos líneas de texto.
+/// Tarjeta de la cuadrícula: portada cuadrada y dos líneas de texto.
+pub fn media_card(
+    ui: &mut Ui,
+    width: f32,
+    art_key: Option<&str>,
+    title: &str,
+    detail: &str,
+    current: bool,
+    playing: bool,
+    art: &mut ArtCache,
+    p: &Palette,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, width + CAPTION), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let cover = rect.with_max_y(rect.top() + width);
+    paint_cover(ui, cover, art_key, art, p);
+    if response.contains_pointer() || response.has_focus() || current {
+        ui.painter().rect_stroke(cover, 6.0, Stroke::new(2.0, p.accent), StrokeKind::Inside);
+    }
+    if playing {
+        let badge = Rect::from_center_size(cover.left_top() + vec2(24.0, 24.0), vec2(32.0, 32.0));
+        ui.painter().rect_filled(badge, 6.0, p.accent.gamma_multiply(0.85));
+        paint_playing(ui, badge.center(), p.on_accent);
+    }
+    let color = if current || playing { p.mark } else { p.ink };
+    let above = Rect::from_min_size(cover.left_bottom() + vec2(0.0, 4.0), vec2(width, 20.0));
+    text_in(ui, above, title, body(14.0), color, Align::Min);
+    text_in(ui, above.translate(vec2(0.0, 18.0)), detail, body(12.5), p.muted, Align::Min);
+    describe(&response, title);
+    response
+}
+
+/// Portada y dos líneas de texto. `current` resalta el título; `playing`
+/// además pone las barras sobre la portada.
 pub fn paint_media(
     ui: &Ui,
     rect: Rect,
@@ -200,12 +263,14 @@ pub fn paint_media(
     title: &str,
     detail: &str,
     current: bool,
+    playing: bool,
     art: &mut ArtCache,
     p: &Palette,
 ) {
     let cover = Rect::from_center_size(rect.left_center() + vec2(26.0, 0.0), vec2(40.0, 40.0));
     paint_cover(ui, cover, art_key, art, p);
-    if current {
+    let current = current || playing;
+    if playing {
         ui.painter().rect_filled(cover, 6.0, p.accent.gamma_multiply(0.85));
         paint_playing(ui, cover.center(), p.on_accent);
     }
@@ -268,20 +333,29 @@ impl RnrApp {
             SongAction::PlayNext(i) => {
                 self.notify(format!("\"{}\" sigue en la cola.", songs[i].title));
                 self.queue.add_next(songs[i].clone());
+                self.queue_changed();
             }
             SongAction::Add(i) => {
                 self.notify(format!("\"{}\" se agregó a la cola.", songs[i].title));
                 self.queue.add(vec![songs[i].clone()]);
+                self.queue_changed();
             }
             SongAction::AddToList(i) => self.pick_playlist(vec![songs[i].clone()]),
             SongAction::OpenAlbum(i) => self.open_album_of(&songs[i]),
-            SongAction::Remove(i) => self.queue.remove(i),
-            SongAction::Move(from, to) => self.queue.move_to(from, to),
+            SongAction::Remove(i) => {
+                self.queue.remove(i);
+                self.queue_changed();
+            }
+            SongAction::Move(from, to) => {
+                self.queue.move_to(from, to);
+                self.queue_changed();
+            }
         }
     }
 
     pub(super) fn add_all(&mut self, songs: Vec<Song>) {
         self.notify(format!("{} en la cola.", song_count(songs.len())));
         self.queue.add(songs);
+        self.queue_changed();
     }
 }

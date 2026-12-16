@@ -11,6 +11,7 @@ mod lyrics;
 mod playlist;
 mod presets;
 mod queue;
+mod scene_shuffle;
 mod smtc;
 mod song;
 mod spotify;

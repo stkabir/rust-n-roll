@@ -41,7 +41,7 @@ impl RnrApp {
         ui.scope_builder(row, |ui| self.draw_extras(ui, compact, p));
     }
 
-    fn draw_progress(&mut self, ui: &Ui, rect: Rect, p: &Palette) {
+    pub(super) fn draw_progress(&mut self, ui: &Ui, rect: Rect, p: &Palette) {
         let duration = self.duration_secs();
         if duration <= 0.0 {
             return;
@@ -113,7 +113,7 @@ impl RnrApp {
         }
     }
 
-    fn draw_controls(&mut self, ui: &mut Ui, p: &Palette) {
+    pub(super) fn draw_controls(&mut self, ui: &mut Ui, p: &Palette) {
         ui.spacing_mut().item_spacing.x = 10.0;
         if icon_button(ui, Icon::Shuffle, "Aleatorio", self.queue.shuffle(), p).clicked() {
             self.toggle_shuffle();
@@ -176,8 +176,12 @@ impl RnrApp {
             {
                 let active = self.page == page && !self.scene_big && !self.page_hidden;
                 if icon_button(ui, icon, label, active, p).clicked() {
-                    self.page = if active { Page::Home } else { page };
-                    self.show_content();
+                    if active {
+                        self.page_hidden = true;
+                    } else {
+                        self.page = page;
+                        self.show_content();
+                    }
                 }
             }
         }

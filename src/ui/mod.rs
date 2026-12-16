@@ -2,6 +2,7 @@
 //! derecha y la barra de reproducción abajo. Cada archivo aporta un `impl RnrApp`.
 
 mod equalizer;
+mod karaoke;
 mod library;
 mod lists;
 mod lyrics;
@@ -26,11 +27,12 @@ use eframe::egui::{
 
 use eframe::{egui_wgpu, wgpu};
 use veeet::viz::render::WaveRenderer;
+use veeet::viz::VisualPreset;
 
 use crate::app::{Page, RnrApp};
 use crate::config::Config;
 use theme::{body, display, Palette};
-use widgets::{describe, icon_button, menu, menu_item, paint_icon, text_in, Icon};
+use widgets::{describe, icon_button, menu, menu_group, menu_item, menu_line, paint_icon, text_in, Icon};
 
 /// Por debajo de este ancho queda una sola columna.
 pub const COMPACT: f32 = 760.0;
@@ -66,6 +68,11 @@ impl RnrApp {
         let columns = Palette::columns(self.shown);
         let (p, k) = (&center_colors, &columns);
         let full = ui.max_rect();
+        if self.karaoke {
+            self.draw_karaoke(ui, full);
+            self.draw_notice(ui, full, p);
+            return;
+        }
         let compact = full.width() < COMPACT;
         let slide = |id: &str, open: bool| {
             let easing = easing::cubic_out;
@@ -249,8 +256,8 @@ impl RnrApp {
     fn draw_scene_buttons(&mut self, ui: &mut Ui, scene: Rect, floating: bool, p: &Palette) {
         let light = Palette::on_scene(self.shown);
         let shift = if floating { window::BUTTONS_WIDTH + 14.0 } else { 0.0 };
-        let corner = scene.right_top() + vec2(-84.0 - shift, 16.0);
-        let pill = Rect::from_min_size(corner, vec2(74.0, 34.0));
+        let corner = scene.right_top() + vec2(-118.0 - shift, 16.0);
+        let pill = Rect::from_min_size(corner, vec2(108.0, 34.0));
         ui.painter().rect_filled(pill, 17.0, Color32::from_black_alpha(140));
         let builder = UiBuilder::new()
             .id_salt("scene-buttons")
@@ -266,13 +273,29 @@ impl RnrApp {
             let popup = egui::Popup::menu(&scenes)
                 .gap(6.0)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            let height = ui.ctx().content_rect().height() - 120.0;
+            let height = ui.ctx().content_rect().height() - 220.0;
             menu(popup, 180.0, p, |ui| {
+                let shuffle = self.shuffle_cfg.enabled;
+                if menu_item(ui, "Aleatorio", shuffle, p) {
+                    self.set_scene_shuffle(!shuffle);
+                }
+                if shuffle && menu_item(ui, "Siguiente escena", false, p) {
+                    self.next_scene();
+                }
+                menu_line(ui, p);
                 egui::ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(height)
                     .show(ui, |ui| self.draw_scenes(ui, p));
+                menu_line(ui, p);
+                if menu_item(ui, "Editar en Veeet…", false, p) {
+                    self.open_in_veeet();
+                    ui.close();
+                }
             });
+            if icon_button(ui, Icon::Lyrics, "Karaoke (K)", false, &light).clicked() {
+                self.set_karaoke(ui.ctx(), true);
+            }
             let (icon, label) = if self.scene_big {
                 (Icon::Shrink, "Reducir visor")
             } else {
@@ -286,12 +309,34 @@ impl RnrApp {
 
     fn draw_scenes(&mut self, ui: &mut Ui, p: &Palette) {
         let mut chosen = None;
-        for (i, entry) in self.presets.iter().enumerate() {
-            // Sin elección guardada se usa la primera.
-            let active = self.active_preset_id.as_ref().map_or(i == 0, |id| *id == entry.id);
-            if menu_item(ui, &entry.name, active, p) {
-                chosen = Some(entry.clone());
+        // Sin elección guardada se usa la primera.
+        let active = self
+            .active_preset_id
+            .as_deref()
+            .or_else(|| self.presets.first().map(|entry| entry.id.as_str()));
+        let mut drawn = Vec::new();
+        for entry in &self.presets {
+            let Some(group) = scene_group(entry.cfg.preset) else {
+                if menu_item(ui, &entry.name, active == Some(&entry.id), p) {
+                    chosen = Some(entry.clone());
+                }
+                continue;
+            };
+            // El grupo va completo donde aparece su primera escena.
+            if drawn.contains(&group) {
+                continue;
             }
+            drawn.push(group);
+            let members = || self.presets.iter().filter(|e| scene_group(e.cfg.preset) == Some(group));
+            let has_active = members().any(|e| active == Some(&e.id));
+            menu_group(ui, group, has_active, p, |ui| {
+                for entry in members() {
+                    let name = short_name(&entry.name);
+                    if menu_item(ui, &name, active == Some(&entry.id), p) {
+                        chosen = Some(entry.clone());
+                    }
+                }
+            });
         }
         if let Some(entry) = chosen {
             self.apply_preset(entry);
@@ -332,14 +377,19 @@ impl RnrApp {
         }
     }
 
-    /// El visor, en `rect`. `free` es la parte que ningún control tapa.
-    fn draw_scene(&mut self, ui: &mut Ui, rect: Rect, free: Rect) {
+    /// Solo la escena, sin título ni controles.
+    fn paint_scene(&mut self, ui: &Ui, rect: Rect) {
         self.scene_rect = rect;
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             SceneCallback(rect.size()),
         ));
+    }
+
+    /// El visor, en `rect`. `free` es la parte que ningún control tapa.
+    fn draw_scene(&mut self, ui: &mut Ui, rect: Rect, free: Rect) {
+        self.paint_scene(ui, rect);
         let response = ui.interact(free, Id::unique("scene"), Sense::click_and_drag());
         if !self.fullscreen {
             window::drag_window(ui, &response);
@@ -411,6 +461,24 @@ impl RnrApp {
         if undo && let Some(undo) = self.notice.take().and_then(|n| n.undo) {
             self.undo(undo);
         }
+    }
+}
+
+/// El submenú ya dice el tipo: «Esfera pulso» se muestra como «Pulso».
+pub(super) fn short_name(name: &str) -> String {
+    let rest = ["Esfera ", "Plenóptico "].iter().find_map(|prefix| name.strip_prefix(prefix));
+    let mut chars = rest.unwrap_or(name).chars();
+    chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect()
+}
+
+/// Submenú donde van las escenas de un mismo tipo de motor.
+pub(super) fn scene_group(engine: VisualPreset) -> Option<&'static str> {
+    use VisualPreset::*;
+    match engine {
+        SphereBubble | SpherePulse | Gravity => Some("Esferas"),
+        PlenCircles | PlenLines | PlenBars => Some("Plenóptico"),
+        Lorenz | Rossler | Aizawa | Thomas => Some("Atractores"),
+        _ => None,
     }
 }
 

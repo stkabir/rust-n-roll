@@ -18,6 +18,7 @@ use librespot_core::cache::Cache;
 use librespot_core::config::{DeviceType, SessionConfig};
 use librespot_core::error::ErrorKind;
 use librespot_core::session::Session;
+use librespot_core::SpotifyUri;
 use librespot_metadata::audio::{AudioItem, UniqueFields};
 use librespot_playback::audio_backend::{Sink, SinkResult};
 use librespot_playback::config::{NormalisationMethod, PlayerConfig};
@@ -37,6 +38,9 @@ pub const DEVICE_NAME: &str = "Rust'n'Roll";
 pub const SPOTIFY_RATE: u32 = 44_100;
 pub const SPOTIFY_CHANNELS: u16 = 2;
 
+/// Canciones que siguen de las que se piden los datos para mostrarlas.
+const MAX_UPCOMING: usize = 50;
+
 /// ~300 ms de audio: absorbe tirones sin retrasar los cambios de pista.
 const RING_CAP: usize = SPOTIFY_RATE as usize * SPOTIFY_CHANNELS as usize * 3 / 10;
 
@@ -47,6 +51,13 @@ pub struct Run {
     pub index: usize,
     pub repeat_all: bool,
     pub repeat_one: bool,
+    /// Solo lo muestra a los otros dispositivos: `uris` ya viene en el orden
+    /// que se va a tocar.
+    pub shuffle: bool,
+    /// Milisegundo donde empieza la primera; distinto de 0 al rehacer la cola.
+    pub seek_ms: u32,
+    /// `false` la deja cargada en pausa.
+    pub start_playing: bool,
 }
 
 enum DeviceCommand {
@@ -83,6 +94,10 @@ pub enum DeviceEvent {
     /// No queda nada por sonar; `true` si la última canción terminó completa.
     Stopped(bool),
     Unavailable(String),
+    /// Otro dispositivo eligió qué suena; el orden ahora es suyo.
+    Remote,
+    /// La canción con esa URI y las que el reproductor tocará después.
+    Upcoming(String, Vec<Song>),
     /// Cambios hechos en otro dispositivo.
     Shuffle(bool),
     Repeat { all: bool, one: bool },
@@ -346,7 +361,7 @@ async fn run(
         Some(credentials) => (credentials, true),
         None => (login(setup.allow_login, events).await?, false),
     };
-    let (spirc, task, player) = match connect(&setup, &cache, credentials).await {
+    let (spirc, task, player, session) = match connect(&setup, &cache, credentials).await {
         Err(err) if was_saved && setup.allow_login && err.kind == ErrorKind::PermissionDenied => {
             log::warn!("Spotify rechazó las credenciales guardadas: {err}");
             connect(&setup, &cache, login(true, events).await?).await
@@ -355,6 +370,9 @@ async fn run(
     }
     .context("no se pudo conectar con Spotify")?;
     let mut player_events = player.get_player_event_channel();
+    let mut upcoming = spirc.upcoming();
+    // Datos de la cola en camino; se aborta si la cola cambia antes.
+    let mut describing: Option<tokio::task::JoinHandle<()>> = None;
     let _ = events.send(DeviceEvent::Connected);
 
     let ring = &setup.ring;
@@ -398,12 +416,26 @@ async fn run(
                 }
                 None => break Err(anyhow::anyhow!("el reproductor de Spotify se detuvo")),
             },
+            Ok(()) = upcoming.changed() => {
+                let now = upcoming.borrow_and_update().clone();
+                if let Some(old) = describing.take() {
+                    old.abort();
+                }
+                let (session, events) = (session.clone(), events.clone());
+                describing = Some(tokio::spawn(async move {
+                    let songs = describe(&session, &now.next).await;
+                    let _ = events.send(DeviceEvent::Upcoming(now.current, songs));
+                }));
+            },
             () = &mut task => {
                 break Err(anyhow::anyhow!("se perdió la conexión con Spotify"));
             }
         }
     };
 
+    if let Some(task) = describing {
+        task.abort();
+    }
     // Cerrar antes de soltar el player: su Drop espera al hilo que escribe.
     ring.close();
     if result.is_ok() && spirc.shutdown().is_ok() {
@@ -416,10 +448,10 @@ async fn run(
 
 fn load(spirc: &Spirc, run: Run) -> Result<(), librespot_core::Error> {
     let options = LoadRequestOptions {
-        start_playing: true,
-        seek_to: 0,
+        start_playing: run.start_playing,
+        seek_to: run.seek_ms,
         context_options: Some(LoadContextOptions::Options(Options {
-            shuffle: false,
+            shuffle: run.shuffle,
             repeat: run.repeat_all,
             repeat_track: run.repeat_one,
         })),
@@ -472,6 +504,9 @@ impl Translator {
                 DeviceEvent::Active
             }
             PlayerEvent::SessionDisconnected { .. } => DeviceEvent::Released,
+            // Al activarse también llega; fuera de eso, lo manda el parche de
+            // `vendor/librespot-connect` cuando otro dispositivo carga música.
+            PlayerEvent::SessionClientChanged { .. } if !self.activating => DeviceEvent::Remote,
             PlayerEvent::ShuffleChanged { shuffle } if !self.activating => {
                 DeviceEvent::Shuffle(shuffle)
             }
@@ -485,6 +520,29 @@ impl Translator {
             _ => return None,
         })
     }
+}
+
+/// Datos de las primeras canciones de la lista, en orden. Las que no se
+/// encuentran se omiten.
+async fn describe(session: &Session, uris: &[String]) -> Vec<Song> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, uri) in uris.iter().take(MAX_UPCOMING).enumerate() {
+        let Ok(id) = SpotifyUri::from_uri(uri) else {
+            continue;
+        };
+        let session = session.clone();
+        tasks.spawn(async move { (i, AudioItem::get_file(&session, id).await) });
+    }
+    let mut found = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((i, Ok(item))) => found.push((i, to_song(item))),
+            Ok((_, Err(err))) => log::warn!("Spotify: datos de la cola: {err}"),
+            Err(_) => {}
+        }
+    }
+    found.sort_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, song)| song).collect()
 }
 
 fn to_song(item: AudioItem) -> Song {
@@ -522,7 +580,7 @@ async fn connect(
     setup: &Setup,
     cache: &Cache,
     credentials: Credentials,
-) -> Result<(Spirc, impl Future<Output = ()> + use<>, Arc<Player>), librespot_core::Error> {
+) -> Result<(Spirc, impl Future<Output = ()> + use<>, Arc<Player>, Session), librespot_core::Error> {
     let config = SessionConfig {
         device_id: setup.device_id.clone(),
         // Al terminar la cola sigue la app, no las recomendaciones de Spotify.
@@ -553,8 +611,8 @@ async fn connect(
     };
     let mixer = Arc::new(SharedVolume(setup.volume.clone()));
     let (spirc, task) =
-        Spirc::new(connect_config, session, credentials, player.clone(), mixer).await?;
-    Ok((spirc, task, player))
+        Spirc::new(connect_config, session.clone(), credentials, player.clone(), mixer).await?;
+    Ok((spirc, task, player, session))
 }
 
 /// Pide permiso para reproducir en el navegador.
@@ -640,7 +698,15 @@ mod tests {
 
         // La segunda vuelta cubre el cambio de canción mientras otra suena.
         for uri in ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:7qiZfU4dY1lWllzX7mPBI3"] {
-            device.load(Run { uris: vec![uri.into()], index: 0, repeat_all: false, repeat_one: false });
+            device.load(Run {
+                uris: vec![uri.into()],
+                index: 0,
+                repeat_all: false,
+                repeat_one: false,
+                shuffle: false,
+                seek_ms: 0,
+                start_playing: true,
+            });
             engine.play_spotify(device.ring.clone());
             let (mut peak, mut position) = (0.0f32, 0);
             let start = std::time::Instant::now();

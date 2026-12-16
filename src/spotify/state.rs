@@ -23,8 +23,6 @@ const MAX_ITEMS: usize = 3000;
 const MAX_FAILURES: u32 = 3;
 /// Lo que puede tardar Spotify en cumplir una orden antes de darla por perdida.
 const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Espera para que la Web API refleje un cambio reciente.
-const SYNC_DELAY: Duration = Duration::from_millis(900);
 /// El volumen se envía cuando deja de moverse.
 const VOLUME_DELAY: Duration = Duration::from_millis(200);
 
@@ -111,7 +109,6 @@ enum Fetch {
     Search(String, Vec<Song>),
     Profile(Profile),
     Outputs(Vec<Output>),
-    Upcoming(String, Vec<Song>),
     /// No se pudo guardar o quitar esta canción de las favoritas.
     LikeErr(Song, bool),
     Notice(String),
@@ -160,6 +157,10 @@ pub struct Spotify {
     repeat_one: bool,
     /// El orden lo decide otro dispositivo; la cola de la app solo lo refleja.
     following: bool,
+    /// Lo que el reproductor dice que suena y lo que sigue.
+    device_next: Option<(String, Vec<Song>)>,
+    /// Avisos que van después del que devolvió el evento en curso.
+    later: Vec<Update>,
     /// Canción pedida que todavía no suena.
     pending: Option<(String, Instant)>,
     /// La app soltó el reproductor y falta que Spotify lo confirme.
@@ -206,6 +207,8 @@ impl Spotify {
             repeat_all: false,
             repeat_one: false,
             following: false,
+            device_next: None,
+            later: Vec::new(),
             pending: None,
             releasing: None,
             volume: to_u16(volume),
@@ -396,24 +399,17 @@ impl Spotify {
         });
     }
 
-    /// Consulta lo que otro dispositivo puso en la cola.
-    fn load_upcoming(&self) {
-        self.query(|api, tx| {
-            std::thread::sleep(SYNC_DELAY);
-            match api.call(|c| c.current_user_queue()) {
-                Ok(queue) => {
-                    let song = |item| match item {
-                        PlayableItem::Track(track) => to_song(track),
-                        _ => None,
-                    };
-                    if let Some(current) = queue.currently_playing.and_then(song) {
-                        let songs = queue.queue.into_iter().filter_map(song).collect();
-                        let _ = tx.send(Fetch::Upcoming(current.id, songs));
-                    }
-                }
-                Err(err) => log::warn!("Spotify: cola: {err}"),
-            }
-        });
+    /// Muestra lo que el reproductor tocará después, si ya se sabe.
+    fn show_upcoming(&mut self) {
+        let Some((uri, songs)) = &self.device_next else {
+            return;
+        };
+        if !self.following || self.playing.as_ref() != Some(uri) {
+            return;
+        }
+        self.run.truncate(1);
+        self.run.extend(songs.iter().map(|s| s.id.clone()));
+        self.later.push(Update::Upcoming(uri.clone(), songs.clone()));
     }
 
     /// Iguala el volumen de la app con el que ven los otros dispositivos.
@@ -459,16 +455,35 @@ impl Spotify {
         }
         let (device, _) = self.device.as_ref()?;
         let uri = run.uris.get(run.index)?.clone();
+        let seek_ms = run.seek_ms;
+        self.run = run.uris.clone();
+        self.repeat_all = run.repeat_all;
+        self.repeat_one = run.repeat_one;
+        self.following = false;
+        // Si ya suena, el reproductor no la recarga ni avisa: no hay nada que
+        // esperar.
+        let waits = !self.already_sounding(&uri);
+        device.load(run);
+        if waits {
+            self.pending = Some((uri.clone(), Instant::now()));
+            self.loading = true;
+            self.position_ms = seek_ms;
+        }
+        self.playing = Some(uri);
+        Some(device.ring.clone())
+    }
+
+    /// Cambia lo que sigue sin cortar la canción que suena, que debe ser la
+    /// de `run.index`.
+    pub fn requeue(&mut self, run: Run) {
+        let Some((device, _)) = &self.device else {
+            return;
+        };
         self.run = run.uris.clone();
         self.repeat_all = run.repeat_all;
         self.repeat_one = run.repeat_one;
         self.following = false;
         device.load(run);
-        self.pending = Some((uri.clone(), Instant::now()));
-        self.playing = Some(uri);
-        self.loading = true;
-        self.position_ms = 0;
-        Some(device.ring.clone())
     }
 
     pub fn ring(&self) -> Option<Arc<SpotifyRing>> {
@@ -486,6 +501,26 @@ impl Spotify {
             return self.run.get(at);
         }
         self.run.get(at + 1).or(self.run.first().filter(|_| self.repeat_all))
+    }
+
+    /// El reproductor ya tiene, después de la actual, las mismas canciones que
+    /// `uris` después de `index`. Spotify no deja quitar de su cola: si no
+    /// coinciden, hay que volver a cargarle la lista.
+    pub fn plays_run(&self, uris: &[String], index: usize) -> bool {
+        let Some(at) = self.run.iter().position(|uri| Some(uri) == self.playing.as_ref()) else {
+            return false;
+        };
+        uris.get(index) == self.playing.as_ref() && self.run[at..] == uris[index..]
+    }
+
+    /// El reproductor ya la está tocando (o la tiene en pausa).
+    fn already_sounding(&self, uri: &str) -> bool {
+        !self.loading && self.is_playing(uri)
+    }
+
+    /// Es la última canción que pidió la app o que avisó el reproductor.
+    pub fn is_playing(&self, uri: &str) -> bool {
+        self.playing.as_deref() == Some(uri)
     }
 
     /// El reproductor seguirá solo con otra canción.
@@ -582,6 +617,11 @@ impl Spotify {
         if self.login_started.is_some_and(|t| t.elapsed() > LOGIN_TIMEOUT) {
             self.cancel_login(LibraryStatus::Failed("el login tardó demasiado".into()));
         }
+        // Una orden sin respuesta no deja el botón cargando para siempre.
+        if self.pending.as_ref().is_some_and(|(_, since)| since.elapsed() > ORDER_TIMEOUT) {
+            self.pending = None;
+            self.loading = false;
+        }
         let events: Vec<DeviceEvent> = self
             .device
             .as_ref()
@@ -589,6 +629,7 @@ impl Spotify {
             .unwrap_or_default();
         for event in events {
             updates.extend(self.on_device_event(event));
+            updates.append(&mut self.later);
         }
         let fetches: Vec<Fetch> = self.rx.try_iter().collect();
         for fetch in fetches {
@@ -651,10 +692,11 @@ impl Spotify {
                 self.failures = 0;
                 self.position_ms = ms;
                 let changed = self.playing.as_ref() != Some(&song.id);
+                // Antes de `follow`: la cola del reproductor pudo llegar primero.
+                self.playing = Some(song.id.clone());
                 if changed && (self.following || !self.run.contains(&song.id)) {
                     self.follow(song.id.clone());
                 }
-                self.playing = Some(song.id.clone());
                 Some(Update::Playing(song))
             }
             DeviceEvent::Paused(ms) => {
@@ -678,10 +720,26 @@ impl Spotify {
                 let handled = ended && !self.following;
                 (self.is_active() && self.pending.is_none() && !handled).then_some(Update::Stopped)
             }
-            DeviceEvent::Shuffle(on) => self.playing.clone().map(|uri| {
-                self.follow(uri);
-                Update::Shuffle(on)
-            }),
+            DeviceEvent::Upcoming(uri, songs) => {
+                self.device_next = Some((uri, songs));
+                self.show_upcoming();
+                None
+            }
+            DeviceEvent::Remote => {
+                // Lo que pidió la app ya no cuenta: el orden lo lleva el otro.
+                self.pending = None;
+                self.following = true;
+                self.run.clear();
+                None
+            }
+            DeviceEvent::Shuffle(on) => {
+                let uri = self.playing.clone()?;
+                // Con la lista de la app, la app la revuelve y se la vuelve a pasar.
+                if self.following {
+                    self.follow(uri);
+                }
+                Some(Update::Shuffle(on))
+            }
             DeviceEvent::Repeat { all, one } => {
                 self.repeat_all = all;
                 self.repeat_one = one;
@@ -709,7 +767,7 @@ impl Spotify {
     fn follow(&mut self, uri: String) {
         self.following = true;
         self.run = vec![uri];
-        self.load_upcoming();
+        self.show_upcoming();
     }
 
     fn on_fetch(&mut self, fetch: Fetch) -> Option<Update> {
@@ -741,14 +799,6 @@ impl Spotify {
             Fetch::Outputs(outputs) => {
                 self.outputs = Some(outputs);
                 None
-            }
-            Fetch::Upcoming(uri, songs) => {
-                if !self.following || self.playing.as_ref() != Some(&uri) {
-                    return None;
-                }
-                self.run.truncate(1);
-                self.run.extend(songs.iter().map(|s| s.id.clone()));
-                Some(Update::Upcoming(uri, songs))
             }
             Fetch::LikeErr(song, like) => {
                 self.set_liked(&song, !like);
@@ -860,11 +910,33 @@ mod tests {
         assert!(spotify.is_following());
         // Mientras no se sepa qué sigue, manda el otro dispositivo.
         assert!(spotify.continues_with(None));
-        spotify.on_fetch(Fetch::Upcoming("x".into(), vec![song("y", "y", 1)]));
+        spotify.on_device_event(DeviceEvent::Upcoming("x".into(), vec![song("y", "y", 1)]));
         assert!(spotify.continues_with(Some(&song("y", "y", 1))));
         assert!(!spotify.continues_with(Some(&song("z", "z", 1))));
         assert!(matches!(spotify.on_device_event(DeviceEvent::Released), Some(Update::Released)));
         assert!(!spotify.is_active());
+    }
+
+    #[test]
+    fn upcoming_that_arrives_before_the_song_is_shown() {
+        let mut spotify = Spotify::disconnected(0.5);
+        spotify.on_device_event(DeviceEvent::Remote);
+        spotify.on_device_event(DeviceEvent::Upcoming("x".into(), vec![song("y", "y", 1)]));
+        assert!(matches!(spotify.on_device_event(playing("x")), Some(Update::Playing(_))));
+        assert!(matches!(spotify.later.as_slice(), [Update::Upcoming(uri, _)] if uri == "x"));
+        assert!(spotify.continues_with(Some(&song("y", "y", 1))));
+    }
+
+    #[test]
+    fn song_that_already_sounds_is_not_waited_for() {
+        let mut spotify = own_run();
+        spotify.on_device_event(playing("a"));
+        // El fin de una y el inicio de la otra llegan en la misma tanda.
+        spotify.on_device_event(DeviceEvent::EndOfTrack("a".into()));
+        spotify.on_device_event(playing("b"));
+        assert!(!spotify.loading);
+        assert!(spotify.already_sounding("b"));
+        assert!(!spotify.already_sounding("a"));
     }
 
     #[test]
@@ -878,5 +950,16 @@ mod tests {
         assert!(!spotify.is_following());
         // Es la última: le toca a la app.
         assert!(!spotify.continues());
+    }
+
+    #[test]
+    fn a_removed_song_means_the_player_needs_the_queue_again() {
+        let spotify = own_run();
+        let uris = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert!(spotify.plays_run(&uris(&["a", "b"]), 0));
+        // Spotify no deja quitar de su cola: sin "b" ya no coincide.
+        assert!(!spotify.plays_run(&uris(&["a"]), 0));
+        assert!(!spotify.plays_run(&uris(&["a", "c", "b"]), 0));
+        assert!(!spotify.plays_run(&uris(&["b"]), 0));
     }
 }
