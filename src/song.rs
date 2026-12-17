@@ -51,8 +51,8 @@ impl Song {
 
     /// Página de la canción en Spotify.
     pub fn web_url(&self) -> Option<String> {
-        let id = self.id.strip_prefix("spotify:track:")?;
-        Some(format!("https://open.spotify.com/track/{id}"))
+        let (kind, id) = self.id.strip_prefix("spotify:")?.split_once(':')?;
+        matches!(kind, "track" | "episode").then(|| format!("https://open.spotify.com/{kind}/{id}"))
     }
 
     /// Todas las palabras aparecen en el título, el artista o el álbum.

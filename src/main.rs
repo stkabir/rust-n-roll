@@ -44,6 +44,8 @@ fn main() -> eframe::Result {
             cfg.window.height.unwrap_or(760.0).max(480.0),
         ])
         .with_min_inner_size([480.0, 480.0])
+        // Siempre abre maximizada; el tamaño guardado es para restaurar.
+        .with_maximized(true)
         .with_decorations(false)
         .with_taskbar(true);
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {

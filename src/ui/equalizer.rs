@@ -10,7 +10,7 @@ use eframe::egui::{
 use super::theme::{body, Palette};
 use super::widgets::{chip, empty, text_in};
 use crate::app::RnrApp;
-use crate::eq::{self, preset_gains, EQ_BANDS, EQ_LABELS, EQ_RANGE, PRESETS};
+use crate::eq::{self, EQ_BANDS, EQ_LABELS, EQ_RANGE, GENRES, PRESETS};
 
 /// Lo que cabe en la gráfica, en dB: las bandas vecinas se suman.
 const VISIBLE: f32 = 16.0;
@@ -35,12 +35,23 @@ impl RnrApp {
                 ui.colored_label(p.muted, if enabled { "Activado" } else { "Apagado" });
             });
         });
+        // El género que se ve, mientras la página esté abierta.
+        let genre_id = ui.scope_id().with("eq-genre");
+        let mut genre = ui.data(|d| d.get_temp::<usize>(genre_id)).unwrap_or(0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for name in PRESETS {
-                let preset = preset_gains(name);
-                if chip(ui, name, enabled && gains == preset, p) {
-                    (enabled, gains) = (true, preset);
+            for (i, name) in GENRES.iter().enumerate() {
+                if chip(ui, name, genre == i, p) {
+                    genre = i;
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(genre_id, genre));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for preset in PRESETS.iter().filter(|preset| preset.genre == GENRES[genre]) {
+                if chip(ui, preset.name, enabled && gains == preset.gains, p) {
+                    (enabled, gains) = (true, preset.gains);
                     save = true;
                 }
             }

@@ -13,7 +13,7 @@ use veeet::viz::{AnalysisFrame, AnalysisSettings, Analyzer, VisualCfg, VisualPre
 use crate::art::{self, ArtCache};
 use crate::avatar::{self, Avatar};
 use crate::config::{write_file, Config};
-use crate::themes::{Colors, Theme};
+use crate::themes::{Appearance, Colors, Theme};
 use crate::engine::{Engine, Track};
 use crate::eq::EQ_RANGE;
 use crate::library::{self, ScanEvent};
@@ -25,7 +25,7 @@ use crate::queue::{Queue, Repeat, Snapshot};
 use crate::smtc::{Smtc, SmtcCommand};
 use crate::song::{self, fold, Group, Song, Sort};
 use crate::taskbar::Taskbar;
-use crate::spotify::{Run, Spotify, SpotifyRing, Update};
+use crate::spotify::{RemoteItem, Run, Spotify, SpotifyRing, Update};
 use crate::ui::songs::LIKED_ART;
 use crate::ui::theme::{self, Palette};
 use crate::ui::tracks::Tracks;
@@ -79,6 +79,8 @@ pub(crate) enum Tab {
     Playlists,
     Albums,
     Artists,
+    /// Podcasts guardados en Spotify.
+    Podcasts,
     Folders,
 }
 
@@ -110,7 +112,7 @@ pub(crate) struct Playlist {
 
 /// Álbum o lista abierta en la biblioteca.
 pub(crate) struct Opened {
-    /// "Lista", "Álbum", "Artista" o "Carpeta".
+    /// "Lista", "Álbum", "Artista", "Podcast" o "Carpeta".
     pub kind: &'static str,
     pub title: String,
     pub author: String,
@@ -254,6 +256,8 @@ pub struct RnrApp {
     pub(crate) notice: Option<Notice>,
     pub(crate) colors: Colors,
     pub(crate) saved_colors: Colors,
+    /// Tema de cada modo, claro u oscuro.
+    pub(crate) appearance: Appearance,
     /// Colores en pantalla, que se acercan a los elegidos.
     pub(crate) shown: Colors,
     fade: (Colors, Colors, Instant),
@@ -371,7 +375,7 @@ impl RnrApp {
             scene_time: 0.0,
             scene_rect: egui::Rect::ZERO,
             queue: Queue::new(session, config.session_index),
-            spotify: Spotify::new(config.spotify_client_id, config.volume),
+            spotify: Spotify::new(config.spotify_client_id, config.volume, config.spotify_cache_mb, config.offline),
             file_duration: None,
             next_file: None,
             next_tx,
@@ -433,6 +437,7 @@ impl RnrApp {
             notice: None,
             colors: config.colors,
             saved_colors: config.colors,
+            appearance: config.appearance.clone(),
             shown: config.colors,
             fade: (config.colors, config.colors, Instant::now()),
             themes: config.themes,
@@ -509,15 +514,16 @@ impl RnrApp {
         }
 
         // Los colores se funden con los nuevos, en vez de saltar.
-        if self.fade.1 != self.colors {
+        let target = self.mode_colors(ctx);
+        if self.fade.1 != target {
             // Al arrastrar, el color cambia en cada cuadro: la transición volvería a
             // empezar siempre y no se vería nada hasta soltar.
             let dragging = ctx.input(|i| i.pointer.any_down());
-            let from = if dragging { self.colors } else { self.shown };
-            self.fade = (from, self.colors, now);
+            let from = if dragging { target } else { self.shown };
+            self.fade = (from, target, now);
         }
         let t = self.fade.2.elapsed().as_secs_f32() / THEME_FADE;
-        self.shown = self.fade.0.lerp(self.colors, t.min(1.0));
+        self.shown = self.fade.0.lerp(target, t.min(1.0));
         if self.styled != Some(self.shown) {
             self.styled = Some(self.shown);
             let palette = Palette::center(self.shown);
@@ -528,10 +534,12 @@ impl RnrApp {
         }
 
         // Geometría de la ventana, para recordar posición y tamaño. Minimizada,
-        // Windows la reporta fuera de la pantalla.
+        // Windows la reporta fuera de la pantalla. Maximizada no cuenta: es el
+        // tamaño al que vuelve al restaurar.
         if !self.fullscreen
             && !hidden
             && let Some(window) = frame.winit_window()
+            && !window.is_maximized()
         {
             let ppp = ctx.pixels_per_point() as f64;
             let size = window.inner_size().to_logical::<f32>(ppp);
@@ -559,6 +567,7 @@ impl RnrApp {
         self.poll_next_file();
         // El archivo terminó por sí solo (Spotify avisa con sus eventos).
         if !self.spotify.is_active()
+            && !self.spotify.is_remote()
             && self.is_playing()
             && self.engine.as_ref().is_some_and(|e| e.ended())
         {
@@ -654,12 +663,46 @@ impl RnrApp {
 
     // ——— Reproducción ————————————————————————————————————————————
 
+    /// Entra o sale del modo sin conexión.
+    pub(crate) fn set_offline(&mut self, on: bool) {
+        if on && self.spotify.is_active() {
+            if let Some(engine) = &self.engine {
+                engine.stop();
+            }
+            self.spotify_output = None;
+            self.finish();
+        }
+        self.spotify.set_offline(on);
+        self.library_dirty = true;
+        self.save_config();
+        let text = if on { "Sin conexión: solo suena música de este equipo." } else { "Conectando con Spotify…" };
+        self.notify(text.into());
+    }
+
+    /// Colores que se ven ahora: los del tema elegido para el modo claro u
+    /// oscuro, o los predeterminados si ese modo no tiene tema.
+    pub(crate) fn mode_colors(&self, ctx: &egui::Context) -> Colors {
+        let dark = ctx.system_theme().map(|theme| theme == egui::Theme::Dark);
+        self.appearance.colors(dark, &self.themes).unwrap_or(self.colors)
+    }
+
     /// Reemplaza la cola y reproduce desde `start`.
     pub(crate) fn play_list(&mut self, songs: Vec<Song>, start: usize) {
         // Quien llama desde una lista de la barra lateral lo vuelve a poner.
         self.playing_from = None;
         self.queue.play_from(songs, start);
         self.play_current();
+    }
+
+    /// Reproduce la lista entera: con el aleatorio, desde una al azar.
+    pub(crate) fn play_all(&mut self, songs: Vec<Song>) {
+        let start = self.random_start(songs.len());
+        self.play_list(songs, start);
+    }
+
+    /// Dónde empieza una lista entera: al azar si el aleatorio está activado.
+    pub(crate) fn random_start(&mut self, len: usize) -> usize {
+        if self.queue.shuffle() && len > 0 { self.queue.random(len) } else { 0 }
     }
 
     /// Reproduce la canción actual de la cola, sea archivo o de Spotify.
@@ -687,10 +730,17 @@ impl RnrApp {
         let Some(song) = self.queue.current().cloned() else {
             return true;
         };
+        // Reproducir aquí deja de seguir al otro equipo.
+        self.spotify.unwatch_remote();
         let Some(engine) = &self.engine else {
             self.notify("No hay dispositivo de audio.".into());
             return true;
         };
+        if song.is_spotify() && self.spotify.is_offline() {
+            // Sin red no hay claves para descifrar: ni la caché sirve.
+            self.notify(format!("\"{}\" es de Spotify y estás sin conexión.", song.title));
+            return false;
+        }
         if song.is_spotify() {
             self.queue_edited = None;
             let Some(ring) = self.spotify.load(self.spotify_run(0, true)) else {
@@ -801,6 +851,7 @@ impl RnrApp {
         let due = self.wants_play
             && self.play_at.is_none()
             && !self.spotify.is_active()
+            && !self.spotify.is_remote()
             && left <= NEXT_LEAD + self.crossfade;
         let wanted = self.queue.peek(true).filter(|s| due && !s.is_spotify()).map(|s| s.id.clone());
         if self.next_file.as_ref().map(|n| &n.id) == wanted.as_ref() {
@@ -927,6 +978,9 @@ impl RnrApp {
     }
 
     pub(crate) fn is_playing(&self) -> bool {
+        if let Some(remote) = &self.spotify.remote {
+            return self.wants_play && remote.playing;
+        }
         self.wants_play && self.engine.as_ref().is_some_and(|e| !e.is_paused())
     }
 
@@ -940,6 +994,8 @@ impl RnrApp {
     pub(crate) fn position_secs(&self) -> f32 {
         if !self.wants_play {
             0.0
+        } else if let Some(remote) = &self.spotify.remote {
+            remote.position_ms() as f32 / 1000.0
         } else if self.spotify.is_active() {
             self.spotify.position_ms as f32 / 1000.0
         } else {
@@ -951,7 +1007,9 @@ impl RnrApp {
         if !self.wants_play {
             return;
         }
-        if self.spotify.is_active() {
+        if self.spotify.is_remote() {
+            self.spotify.remote_seek((secs * 1000.0) as u32);
+        } else if self.spotify.is_active() {
             self.spotify.seek((secs * 1000.0) as u32);
         } else if let Some(engine) = &self.engine
             && let Err(err) = engine.seek(Duration::from_secs_f32(secs))
@@ -963,6 +1021,14 @@ impl RnrApp {
     /// Con Spotify se pausa su reproductor, y la salida cuando este confirma.
     /// Al revés, quedaría bloqueado esperando espacio en el anillo.
     pub(crate) fn toggle_play(&mut self) {
+        if let Some(remote) = &self.spotify.remote {
+            if remote.playing {
+                self.spotify.remote_pause();
+            } else {
+                self.spotify.remote_play();
+            }
+            return;
+        }
         let Some(engine) = &self.engine else {
             return;
         };
@@ -976,6 +1042,10 @@ impl RnrApp {
     }
 
     pub(crate) fn skip_next(&mut self) {
+        if self.spotify.is_remote() {
+            self.spotify.remote_next();
+            return;
+        }
         if self.queue_edited.is_some() {
             self.sync_spotify_queue();
         }
@@ -988,6 +1058,14 @@ impl RnrApp {
 
     /// Vuelve al inicio de la canción; si va empezando, pasa a la anterior.
     pub(crate) fn skip_prev(&mut self) {
+        if self.spotify.is_remote() {
+            if self.position_secs() > 3.0 {
+                self.seek(0.0);
+            } else {
+                self.spotify.remote_previous();
+            }
+            return;
+        }
         if self.queue_edited.is_some() {
             self.sync_spotify_queue();
         }
@@ -1002,6 +1080,13 @@ impl RnrApp {
     }
 
     pub(crate) fn toggle_shuffle(&mut self) {
+        if let Some(remote) = &self.spotify.remote {
+            // El orden lo lleva el otro equipo; aquí solo se enciende el botón.
+            let on = !remote.shuffle;
+            self.spotify.remote_shuffle(on);
+            self.queue.mark_shuffle(on);
+            return;
+        }
         let on = !self.queue.shuffle();
         if self.spotify.is_following() {
             self.spotify.set_shuffle(on);
@@ -1013,7 +1098,10 @@ impl RnrApp {
 
     pub(crate) fn cycle_repeat(&mut self) {
         self.queue.repeat = self.queue.repeat.cycle();
-        if self.spotify.is_active() {
+        if self.spotify.is_remote() {
+            let (all, one) = (self.queue.repeat == Repeat::All, self.queue.repeat == Repeat::One);
+            self.spotify.remote_repeat(all, one);
+        } else if self.spotify.is_active() {
             let whole = self.queue.items().iter().all(Song::is_spotify);
             let all = self.queue.repeat == Repeat::All && whole;
             self.spotify.set_repeat(all, self.queue.repeat == Repeat::One);
@@ -1068,6 +1156,7 @@ impl RnrApp {
                     self.spotify_output = None;
                     self.wants_play = false;
                     self.spotify.load_outputs();
+                    self.spotify.watch_remote();
                     self.notify("La música pasó a otro dispositivo.".into());
                 }
                 Update::Upcoming(uri, songs) => {
@@ -1112,6 +1201,24 @@ impl RnrApp {
                     self.spotify_output = None;
                     self.finish();
                     self.notify(format!("Spotify se desconectó: {msg}"));
+                }
+                Update::Remote(song) => {
+                    self.playing_from = None;
+                    self.file_duration = None;
+                    self.queue.mark_shuffle(self.spotify.remote.as_ref().is_some_and(|r| r.shuffle));
+                    self.queue.play_from(vec![(*song).clone()], 0);
+                    self.song_started(*song);
+                }
+                Update::RemoteQueue(songs) => {
+                    // Solo si todavía es la misma canción.
+                    if self.spotify.remote.as_ref().is_some_and(|r| self.queue.current().is_some_and(|s| s.id == r.song.id)) {
+                        self.queue.set_upcoming(songs);
+                    }
+                }
+                Update::RemoteEnded => {
+                    self.wants_play = false;
+                    self.notify("Se terminó la música del otro dispositivo.".into());
+                    self.spotify.load_outputs();
                 }
                 Update::Notice(text) => self.notify(text),
             }
@@ -1291,7 +1398,7 @@ impl RnrApp {
             self.queue.add(songs);
             self.queue_changed();
         } else {
-            self.play_list(songs, 0);
+            self.play_all(songs);
         }
     }
 
@@ -1443,6 +1550,20 @@ impl RnrApp {
         } else {
             self.notify(format!("\"{}\" no está en tus álbumes.", song.album));
         }
+    }
+
+    /// Abre un álbum, artista o podcast de Spotify; sus canciones llegan después.
+    pub(crate) fn open_remote(&mut self, kind: &'static str, item: &RemoteItem) {
+        self.spotify.load_playlist(item.uri.clone());
+        self.show_opened(Opened {
+            kind,
+            title: item.name.clone(),
+            author: item.detail.clone(),
+            art: item.art.clone(),
+            source: Some(PlaylistSource::Spotify(item.uri.clone())),
+            songs: None,
+            from: self.page,
+        });
     }
 
     pub(crate) fn open_playlist(&mut self, playlist: &Playlist) {
@@ -1635,7 +1756,7 @@ impl RnrApp {
             .and_then(|p| p.parent())
             .map(|d| d.to_string_lossy().into_owned());
         let songs = paths.iter().map(|p| self.song_for(p)).collect();
-        self.play_list(songs, 0);
+        self.play_all(songs);
     }
 
     pub(crate) fn choose_avatar(&mut self) {
@@ -1837,10 +1958,13 @@ impl RnrApp {
         Config {
             volume: self.volume,
             colors: self.colors,
+            appearance: self.appearance.clone(),
             themes: self.themes.clone(),
             pins: self.pins.clone(),
             animate: self.animate,
             crossfade: self.crossfade,
+            spotify_cache_mb: self.spotify.cache_mb,
+            offline: self.spotify.is_offline(),
             damaged: false,
             mini_sidebar: self.mini_sidebar,
             keep_title: self.keep_title,

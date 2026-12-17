@@ -21,7 +21,7 @@ use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
 use librespot_metadata::audio::{AudioItem, UniqueFields};
 use librespot_playback::audio_backend::{Sink, SinkResult};
-use librespot_playback::config::{NormalisationMethod, PlayerConfig};
+use librespot_playback::config::{Bitrate, PlayerConfig};
 use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::{Mixer, MixerConfig, NoOpVolume};
@@ -45,7 +45,7 @@ const MAX_UPCOMING: usize = 50;
 const RING_CAP: usize = SPOTIFY_RATE as usize * SPOTIFY_CHANNELS as usize * 3 / 10;
 
 /// Canciones que `Spirc` reproduce en orden, empezando por `index`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Run {
     pub uris: Vec<String>,
     pub index: usize,
@@ -82,6 +82,10 @@ pub enum DeviceEvent {
     Connected,
     /// La conexión terminó; hay que crear otro `Device`.
     Error(String),
+    /// Se cayó la conexión y se está intentando recuperar.
+    Reconnecting,
+    /// Volvió la conexión; si había música, se vuelve a cargar donde iba.
+    Reconnected,
     /// La app pasó a ser el dispositivo activo.
     Active,
     /// La música se fue a otro dispositivo, o la app la soltó.
@@ -223,11 +227,13 @@ pub struct Device {
 
 impl Device {
     /// Conecta en segundo plano. Sin credenciales guardadas abre el navegador,
-    /// salvo que `allow_login` sea falso.
+    /// salvo que `allow_login` sea falso. `cache_mb` es el tope de la caché de
+    /// audio; 0 la apaga.
     pub fn start(
         config_dir: &Path,
         allow_login: bool,
         volume: u16,
+        cache_mb: u32,
     ) -> anyhow::Result<(Device, mpsc::Receiver<DeviceEvent>)> {
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
@@ -235,6 +241,8 @@ impl Device {
         let volume = Arc::new(AtomicU16::new(volume));
         let setup = Setup {
             credentials_dir: credentials_dir(config_dir),
+            audio_cache: (cache_mb > 0)
+                .then(|| (audio_cache_dir(config_dir), u64::from(cache_mb) * 1024 * 1024)),
             device_id: device_id(config_dir),
             allow_login,
             ring: ring.clone(),
@@ -322,6 +330,11 @@ impl Device {
     }
 }
 
+/// Canciones ya escuchadas, tal como llegan de Spotify (cifradas).
+pub fn audio_cache_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("spotify-audio")
+}
+
 fn credentials_dir(config_dir: &Path) -> PathBuf {
     // Es una carpeta pese al nombre: librespot guarda credentials.json dentro.
     config_dir.join("spotify-credentials.json")
@@ -344,10 +357,28 @@ fn device_id(config_dir: &Path) -> String {
 
 struct Setup {
     credentials_dir: PathBuf,
+    /// Carpeta de la caché de audio y su tope en bytes; `None` sin caché.
+    audio_cache: Option<(PathBuf, u64)>,
     device_id: String,
     allow_login: bool,
     ring: Arc<SpotifyRing>,
     volume: Arc<AtomicU16>,
+}
+
+/// Esperas antes de cada intento de reconexión.
+const RETRIES: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+/// Cómo terminó una sesión.
+enum End {
+    /// La app pidió cerrar.
+    Shutdown,
+    /// Se cayó la conexión: vale la pena reconectar.
+    Lost(anyhow::Error),
 }
 
 async fn run(
@@ -355,7 +386,8 @@ async fn run(
     mut commands: async_mpsc::UnboundedReceiver<DeviceCommand>,
     events: &mpsc::Sender<DeviceEvent>,
 ) -> anyhow::Result<()> {
-    let cache = Cache::new(Some(setup.credentials_dir.clone()), None, None, None)?;
+    let (audio_dir, audio_limit) = setup.audio_cache.clone().unzip();
+    let cache = Cache::new(Some(setup.credentials_dir.clone()), None, audio_dir, audio_limit)?;
     let saved = cache.credentials();
     let (credentials, was_saved) = match saved {
         Some(credentials) => (credentials, true),
@@ -369,35 +401,104 @@ async fn run(
         result => result,
     }
     .context("no se pudo conectar con Spotify")?;
+    let _ = events.send(DeviceEvent::Connected);
+
+    let ring = &setup.ring;
+    let mut resume = Resume::default();
+    let mut parts = (spirc, Box::pin(task), player, session);
+    loop {
+        let (spirc, mut task, player, session) = parts;
+        let end = serve(ring, &spirc, &mut task, &player, &session, &mut commands, events, &mut resume)
+            .await;
+        // Cerrar antes de soltar el player: su Drop espera al hilo que escribe.
+        ring.close();
+        let err = match end {
+            End::Shutdown => {
+                if spirc.shutdown().is_ok() {
+                    // Avisar a Spotify, para que el dispositivo deje de aparecer.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+                }
+                player.stop();
+                return Ok(());
+            }
+            End::Lost(err) => err,
+        };
+        player.stop();
+        // El hilo del player viejo debe terminar antes de reabrir el anillo.
+        drop((spirc, task, player, session));
+        log::warn!("Spotify: {err:#}; reconectando");
+        let _ = events.send(DeviceEvent::Reconnecting);
+
+        let mut retries = RETRIES.iter();
+        let new = loop {
+            let Some(delay) = retries.next() else {
+                return Err(err);
+            };
+            if !wait(*delay, &mut commands, events, &mut resume).await {
+                return Ok(());
+            }
+            let Some(credentials) = cache.credentials() else {
+                return Err(err);
+            };
+            match connect(&setup, &cache, credentials).await {
+                Ok(new) => break new,
+                Err(err) => log::warn!("Spotify: no se pudo reconectar: {err}"),
+            }
+        };
+        ring.reset();
+        let _ = events.send(DeviceEvent::Reconnected);
+        if let Some(run) = resume.to_run()
+            && let Err(err) = load(&new.0, run)
+        {
+            log::warn!("Spotify: no se pudo retomar la música: {err}");
+        }
+        let (spirc, task, player, session) = new;
+        parts = (spirc, Box::pin(task), player, session);
+    }
+}
+
+/// Atiende una sesión hasta que la app la cierra o se cae la conexión.
+#[allow(clippy::too_many_arguments)]
+async fn serve(
+    ring: &SpotifyRing,
+    spirc: &Spirc,
+    task: &mut (impl Future<Output = ()> + Unpin),
+    player: &Player,
+    session: &Session,
+    commands: &mut async_mpsc::UnboundedReceiver<DeviceCommand>,
+    events: &mpsc::Sender<DeviceEvent>,
+    resume: &mut Resume,
+) -> End {
     let mut player_events = player.get_player_event_channel();
     let mut upcoming = spirc.upcoming();
     // Datos de la cola en camino; se aborta si la cola cambia antes.
     let mut describing: Option<tokio::task::JoinHandle<()>> = None;
-    let _ = events.send(DeviceEvent::Connected);
-
-    let ring = &setup.ring;
     let mut translator = Translator::default();
-    let mut task = std::pin::pin!(task);
-    let result = loop {
+    let end = loop {
         tokio::select! {
             command = commands.recv() => {
+                let Some(command) = command else {
+                    break End::Shutdown;
+                };
+                resume.command(&command);
                 let sent = match command {
-                    Some(DeviceCommand::Load(run)) => load(&spirc, run),
-                    Some(DeviceCommand::Play) => spirc.play(),
-                    Some(DeviceCommand::Pause) => spirc.pause(),
-                    Some(DeviceCommand::Next) => spirc.next(),
-                    Some(DeviceCommand::Previous) => spirc.prev(),
-                    Some(DeviceCommand::Seek(ms)) => spirc.set_position_ms(ms),
-                    Some(DeviceCommand::Shuffle(on)) => spirc.shuffle(on),
-                    Some(DeviceCommand::Repeat { all, one }) => {
+                    DeviceCommand::Load(run) => load(spirc, run),
+                    DeviceCommand::Play => spirc.play(),
+                    DeviceCommand::Pause => spirc.pause(),
+                    DeviceCommand::Next => spirc.next(),
+                    DeviceCommand::Previous => spirc.prev(),
+                    DeviceCommand::Seek(ms) => spirc.set_position_ms(ms),
+                    DeviceCommand::Shuffle(on) => spirc.shuffle(on),
+                    DeviceCommand::Repeat { all, one } => {
                         spirc.repeat(all).and_then(|()| spirc.repeat_track(one))
                     }
-                    Some(DeviceCommand::Volume(volume)) => spirc.set_volume(volume),
-                    Some(DeviceCommand::Release) => spirc.disconnect(true),
-                    Some(DeviceCommand::Shutdown) | None => break Ok(()),
+                    DeviceCommand::Volume(volume) => spirc.set_volume(volume),
+                    DeviceCommand::Release => spirc.disconnect(true),
+                    DeviceCommand::Shutdown => break End::Shutdown,
                 };
+                // Solo falla si `Spirc` ya terminó: la orden queda en `resume`.
                 if let Err(err) = sent {
-                    break Err(err.into());
+                    break End::Lost(err.into());
                 }
             },
             event = player_events.recv() => match event {
@@ -411,13 +512,15 @@ async fn run(
                         _ => {}
                     }
                     if let Some(event) = translator.translate(event) {
+                        resume.event(&event);
                         let _ = events.send(event);
                     }
                 }
-                None => break Err(anyhow::anyhow!("el reproductor de Spotify se detuvo")),
+                None => break End::Lost(anyhow::anyhow!("el reproductor de Spotify se detuvo")),
             },
             Ok(()) = upcoming.changed() => {
                 let now = upcoming.borrow_and_update().clone();
+                resume.upcoming(&now.current, &now.next);
                 if let Some(old) = describing.take() {
                     old.abort();
                 }
@@ -427,23 +530,140 @@ async fn run(
                     let _ = events.send(DeviceEvent::Upcoming(now.current, songs));
                 }));
             },
-            () = &mut task => {
-                break Err(anyhow::anyhow!("se perdió la conexión con Spotify"));
+            () = &mut *task => {
+                break End::Lost(anyhow::anyhow!("se perdió la conexión con Spotify"));
             }
         }
     };
-
     if let Some(task) = describing {
         task.abort();
     }
-    // Cerrar antes de soltar el player: su Drop espera al hilo que escribe.
-    ring.close();
-    if result.is_ok() && spirc.shutdown().is_ok() {
-        // Avisar a Spotify, para que el dispositivo deje de aparecer.
-        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    end
+}
+
+/// Espera antes de reconectar, sin dejar de recibir órdenes. Devuelve `false`
+/// si la app pidió cerrar.
+async fn wait(
+    delay: Duration,
+    commands: &mut async_mpsc::UnboundedReceiver<DeviceCommand>,
+    events: &mpsc::Sender<DeviceEvent>,
+    resume: &mut Resume,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            command = commands.recv() => match command {
+                None | Some(DeviceCommand::Shutdown) => return false,
+                Some(command) => {
+                    resume.command(&command);
+                    // No hay sesión que confirmarlo: la app lo espera.
+                    if matches!(command, DeviceCommand::Release) {
+                        let _ = events.send(DeviceEvent::Released);
+                    }
+                }
+            },
+        }
     }
-    player.stop();
-    result
+}
+
+/// Lo necesario para retomar la música después de reconectar.
+#[derive(Default)]
+struct Resume {
+    /// Lo último que cargó la app.
+    run: Option<Run>,
+    /// La música la eligió otro dispositivo: la que suena y las que siguen.
+    remote: Option<Vec<String>>,
+    uri: Option<String>,
+    position_ms: u32,
+    playing: bool,
+}
+
+impl Resume {
+    fn command(&mut self, command: &DeviceCommand) {
+        match command {
+            DeviceCommand::Load(run) => {
+                self.uri = run.uris.get(run.index).cloned();
+                self.position_ms = run.seek_ms;
+                self.playing = run.start_playing;
+                self.run = Some(run.clone());
+                self.remote = None;
+            }
+            DeviceCommand::Play => self.playing = true,
+            DeviceCommand::Pause => self.playing = false,
+            DeviceCommand::Seek(ms) => self.position_ms = *ms,
+            DeviceCommand::Shuffle(on) => {
+                if let Some(run) = &mut self.run {
+                    run.shuffle = *on;
+                }
+            }
+            DeviceCommand::Repeat { all, one } => {
+                if let Some(run) = &mut self.run {
+                    run.repeat_all = *all;
+                    run.repeat_one = *one;
+                }
+            }
+            DeviceCommand::Release => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    fn event(&mut self, event: &DeviceEvent) {
+        match event {
+            DeviceEvent::Playing(song, ms) => {
+                self.uri = Some(song.id.clone());
+                self.position_ms = *ms;
+                self.playing = true;
+            }
+            DeviceEvent::Paused(ms) => {
+                self.position_ms = *ms;
+                self.playing = false;
+            }
+            DeviceEvent::Position(ms) => self.position_ms = *ms,
+            DeviceEvent::Stopped(_) => self.playing = false,
+            DeviceEvent::Remote => {
+                self.run = None;
+                self.remote = Some(Vec::new());
+            }
+            DeviceEvent::Released => *self = Self::default(),
+            DeviceEvent::Shuffle(on) => self.command(&DeviceCommand::Shuffle(*on)),
+            DeviceEvent::Repeat { all, one } => {
+                self.command(&DeviceCommand::Repeat { all: *all, one: *one })
+            }
+            _ => {}
+        }
+    }
+
+    fn upcoming(&mut self, current: &str, next: &[String]) {
+        if let Some(list) = &mut self.remote {
+            *list = std::iter::once(current.to_owned()).chain(next.iter().cloned()).collect();
+        }
+    }
+
+    /// La lista para volver a cargar, en la canción y el segundo donde iba.
+    fn to_run(&self) -> Option<Run> {
+        let uri = self.uri.as_ref()?;
+        let mut run = match (&self.run, &self.remote) {
+            (Some(run), _) => run.clone(),
+            (None, Some(uris)) => Run {
+                uris: uris.clone(),
+                index: 0,
+                repeat_all: false,
+                repeat_one: false,
+                shuffle: false,
+                seek_ms: 0,
+                start_playing: true,
+            },
+            (None, None) => return None,
+        };
+        // La más cercana después de donde empezó; una canción puede repetirse.
+        let after = run.uris.iter().skip(run.index).position(|u| u == uri).map(|i| i + run.index);
+        run.index = after.or_else(|| run.uris.iter().position(|u| u == uri))?;
+        run.seek_ms = self.position_ms;
+        run.start_playing = self.playing;
+        Some(run)
+    }
 }
 
 fn load(spirc: &Spirc, run: Run) -> Result<(), librespot_core::Error> {
@@ -590,10 +810,10 @@ async fn connect(
     let session = Session::new(config, Some(cache.clone()));
     let player_config = PlayerConfig {
         position_update_interval: Some(Duration::from_millis(500)),
-        // Como en Spotify, las canciones fuertes bajan al nivel de las demás.
-        // Este método solo baja el volumen, sin comprimir.
-        normalisation: true,
-        normalisation_method: NormalisationMethod::Basic,
+        // La mejor calidad que da Spotify Premium (Ogg Vorbis 320 kbps).
+        bitrate: Bitrate::Bitrate320,
+        // Cada canción suena a su volumen original.
+        normalisation: false,
         ..Default::default()
     };
     let ring = setup.ring.clone();
@@ -684,6 +904,83 @@ mod tests {
         assert_eq!(out, [2.0, 2.0]);
     }
 
+    fn run_of(uris: &[&str], index: usize) -> Run {
+        Run {
+            uris: uris.iter().map(|u| u.to_string()).collect(),
+            index,
+            repeat_all: false,
+            repeat_one: true,
+            shuffle: true,
+            seek_ms: 0,
+            start_playing: true,
+        }
+    }
+
+    #[test]
+    fn resume_picks_up_the_song_and_second_where_it_was() {
+        let mut resume = Resume::default();
+        assert!(resume.to_run().is_none());
+        resume.command(&DeviceCommand::Load(run_of(&["a", "b", "c"], 0)));
+        let b = Song { id: "b".into(), ..Default::default() };
+        resume.event(&DeviceEvent::Playing(Box::new(b), 0));
+        resume.event(&DeviceEvent::Position(42_000));
+        resume.command(&DeviceCommand::Pause);
+        let run = resume.to_run().unwrap();
+        assert_eq!((run.index, run.seek_ms, run.start_playing), (1, 42_000, false));
+        assert!(run.repeat_one && run.shuffle);
+        resume.command(&DeviceCommand::Release);
+        assert!(resume.to_run().is_none());
+    }
+
+    #[test]
+    fn resume_follows_music_chosen_on_another_device() {
+        let mut resume = Resume::default();
+        resume.event(&DeviceEvent::Remote);
+        resume.upcoming("x", &["y".into(), "z".into()]);
+        let x = Song { id: "x".into(), ..Default::default() };
+        resume.event(&DeviceEvent::Playing(Box::new(x), 5_000));
+        let run = resume.to_run().unwrap();
+        assert_eq!(run.uris, ["x", "y", "z"]);
+        assert_eq!((run.index, run.seek_ms, run.start_playing), (0, 5_000, true));
+    }
+
+    /// Prueba manual: ¿aparece la app en la lista de dispositivos sin haber
+    /// reproducido nada? `cargo test live_idle -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "necesita credenciales de Spotify y red"]
+    fn live_idle_visibility() {
+        use rspotify::prelude::*;
+        let _ = env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info,librespot=debug"),
+        )
+        .try_init();
+        let dir = crate::config::Config::dir();
+        let (device, events) = Device::start(&dir, false, u16::MAX / 2, 0).unwrap();
+        let id = crate::config::Config::load().spotify_client_id.expect("sin client id");
+        let client = auth::build_client(&id, dir.join("token.json"));
+        let api = auth::restore_token(&client);
+        println!("sesión de la biblioteca: {api}");
+        let start = std::time::Instant::now();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_secs(5));
+            while let Ok(event) = events.try_recv() {
+                println!("{:>6} ms  {event:?}", start.elapsed().as_millis());
+            }
+            if !api {
+                continue;
+            }
+            auth::refresh_if_expired(&client).unwrap();
+            let names: Vec<_> = client
+                .device()
+                .unwrap()
+                .into_iter()
+                .map(|d| format!("{} (activo: {})", d.name, d.is_active))
+                .collect();
+            println!("{:>6} ms  dispositivos: {names:?}", start.elapsed().as_millis());
+        }
+        device.shutdown();
+    }
+
     /// Prueba manual con la cuenta real: `cargo test live_playback -- --ignored --nocapture`.
     #[test]
     #[ignore = "necesita credenciales de Spotify y red"]
@@ -692,7 +989,7 @@ mod tests {
             env_logger::Env::default().default_filter_or("info,librespot=debug"),
         )
         .try_init();
-        let (device, events) = Device::start(&crate::config::Config::dir(), false, u16::MAX / 2).unwrap();
+        let (device, events) = Device::start(&crate::config::Config::dir(), false, u16::MAX / 2, 0).unwrap();
         let engine = crate::engine::Engine::new().unwrap();
         engine.set_volume(0.0);
 

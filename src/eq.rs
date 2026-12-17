@@ -185,22 +185,79 @@ impl EqStage {
     }
 }
 
-pub const PRESETS: [&str; 5] = ["Plano", "Bajos", "Agudos", "Rock", "Vocal"];
-
-/// Presets rápidos del EQ.
-pub fn preset_gains(name: &str) -> [f32; 10] {
-    match name {
-        "Bajos" => [8.0, 7.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "Agudos" => [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 5.0, 7.0, 8.0, 8.0],
-        "Rock" => [6.0, 5.0, 3.0, 1.0, -1.0, -1.0, 1.0, 3.0, 5.0, 6.0],
-        "Vocal" => [-3.0, -2.0, 0.0, 3.0, 5.0, 5.0, 3.0, 0.0, -2.0, -3.0],
-        _ => [0.0; 10],
-    }
+/// Preset del ecualizador: una ganancia en dB por banda de `EQ_BANDS`.
+pub struct Preset {
+    pub name: &'static str,
+    pub genre: &'static str,
+    pub gains: [f32; 10],
 }
+
+const fn preset(name: &'static str, genre: &'static str, gains: [f32; 10]) -> Preset {
+    Preset { name, genre, gains }
+}
+
+pub const GENRES: [&str; 9] = [
+    "General",
+    "Rock",
+    "Electrónica",
+    "Hip-hop y urbano",
+    "Latino",
+    "Acústico",
+    "Clásica y jazz",
+    "Voz",
+    "FxSound",
+];
+
+/// Presets propios, por género, y los de FxSound.
+///
+/// Los de FxSound salen de los presets "Bonus" de `fxsound2/Resources`,
+/// llevados a nuestras bandas interpolando entre sus frecuencias. Los de FxSound
+/// con la misma curva se juntan en uno: se distinguen por sus efectos propios
+/// (fidelidad, ambiente), que esta app no tiene.
+pub const PRESETS: [Preset; 25] = [
+    preset("Plano", "General", [0.0; 10]),
+    preset("Bajos", "General", [8.0, 7.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    preset("Agudos", "General", [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 5.0, 7.0, 8.0, 8.0]),
+    preset("Vocal", "General", [-3.0, -2.0, 0.0, 3.0, 5.0, 5.0, 3.0, 0.0, -2.0, -3.0]),
+    preset("Volumen bajo", "General", [6.0, 4.0, 1.0, 0.0, -1.0, -1.0, 0.0, 1.0, 4.0, 5.0]),
+    preset("Rock", "Rock", [6.0, 5.0, 3.0, 1.0, -1.0, -1.0, 1.0, 3.0, 5.0, 6.0]),
+    preset("Metal", "Rock", [5.0, 4.0, 1.0, -1.0, -3.0, -1.0, 2.0, 4.0, 5.0, 4.0]),
+    preset("Indie", "Rock", [2.0, 2.0, 1.0, 0.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0]),
+    preset("Electrónica", "Electrónica", [6.0, 5.0, 2.0, 0.0, -2.0, 0.0, 1.0, 3.0, 4.0, 5.0]),
+    preset("Club", "Electrónica", [7.0, 6.0, 3.0, 0.0, -1.0, -1.0, 0.0, 2.0, 3.0, 2.0]),
+    preset("Hip-hop", "Hip-hop y urbano", [7.0, 6.0, 4.0, 2.0, 0.0, -1.0, 1.0, 2.0, 2.0, 1.0]),
+    preset("Reggaetón", "Hip-hop y urbano", [8.0, 7.0, 4.0, 1.0, -1.0, -1.0, 1.0, 2.0, 3.0, 3.0]),
+    preset("R&B", "Hip-hop y urbano", [4.0, 4.0, 3.0, 1.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0]),
+    preset("Salsa y cumbia", "Latino", [3.0, 4.0, 3.0, 1.0, 0.0, 1.0, 2.0, 3.0, 3.0, 2.0]),
+    preset("Regional", "Latino", [2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 2.0, 3.0, 2.0, 1.0]),
+    preset("Acústico", "Acústico", [3.0, 3.0, 1.0, 0.0, 1.0, 2.0, 3.0, 3.0, 2.0, 1.0]),
+    preset("Clásica", "Clásica y jazz", [3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]),
+    preset("Jazz", "Clásica y jazz", [2.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 1.0, 2.0, 2.0]),
+    preset("Podcast", "Voz", [-8.0, -5.0, -2.0, 1.0, 3.0, 4.0, 4.0, 2.0, 0.0, -2.0]),
+    preset("Audiolibro", "Voz", [-6.0, -4.0, -1.0, 2.0, 3.0, 3.0, 2.0, 0.0, -1.0, -3.0]),
+    preset("Retro y rock clásico", "FxSound", [0.0, 0.0, 2.0, 2.0, 1.5, 1.0, 0.0, 1.5, -1.0, -1.0]),
+    preset("Country moderno", "FxSound", [0.0, 0.0, 2.0, 2.5, 1.5, 1.0, 0.0, 1.5, -1.0, -1.0]),
+    preset("Trap", "FxSound", [0.0, 0.0, 1.5, 2.5, 1.5, 1.0, 0.0, 1.5, -1.0, -1.0]),
+    preset("Jazz y clásica", "FxSound", [4.5, 4.5, 0.0, 1.0, 1.5, -0.5, -0.5, -0.5, -2.0, 0.0]),
+    preset("Pop y rock moderno", "FxSound", [2.0, 2.0, 0.0, 0.0, -1.5, -2.5, -3.0, -2.5, -1.5, 0.0]),
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_preset_has_a_known_genre_and_fits_the_range() {
+        for preset in &PRESETS {
+            assert!(GENRES.contains(&preset.genre), "{}", preset.name);
+            assert!(preset.gains.iter().all(|g| g.abs() <= EQ_RANGE), "{}", preset.name);
+        }
+        let names: std::collections::HashSet<_> = PRESETS.iter().map(|p| p.name).collect();
+        assert_eq!(names.len(), PRESETS.len(), "nombres repetidos");
+        let curves: std::collections::HashSet<_> =
+            PRESETS.iter().map(|p| p.gains.map(f32::to_bits)).collect();
+        assert_eq!(curves.len(), PRESETS.len(), "curvas repetidas");
+    }
 
     #[test]
     fn curve_matches_the_gain_of_its_band() {

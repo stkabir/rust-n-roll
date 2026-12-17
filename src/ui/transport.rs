@@ -11,8 +11,11 @@ use super::widgets::{bar, fmt_time, icon_button, menu, menu_item, menu_line, men
 use crate::app::{Page, RnrApp, Side};
 use crate::queue::Repeat;
 use crate::spotify::LibraryStatus;
+use std::time::Duration;
 
 /// Ancho de los botones de la derecha con la barra de volumen.
+/// Segundos entre consultas de los equipos mientras el menú está abierto.
+const OUTPUTS_REFRESH: f64 = 5.0;
 const EXTRAS: f32 = 394.0;
 
 /// El ecualizador y los temas caben en la barra. Si no, van en el menú de la cuenta.
@@ -202,13 +205,16 @@ impl RnrApp {
     }
 
     fn draw_outputs_button(&mut self, ui: &mut Ui, p: &Palette) {
-        let elsewhere = self
-            .spotify
-            .outputs
-            .iter()
-            .flatten()
-            .find(|o| o.active && !o.is_this_app() && !self.is_playing())
-            .map(|o| format!("Sonando en {}", o.name));
+        let elsewhere = match &self.spotify.remote {
+            Some(remote) => Some(format!("Sonando en {}", remote.device_name)),
+            None => self
+                .spotify
+                .outputs
+                .iter()
+                .flatten()
+                .find(|o| o.active && !o.is_this_app() && !self.is_playing())
+                .map(|o| format!("Sonando en {}", o.name)),
+        };
         let label = elsewhere.as_deref().unwrap_or("Dispositivos");
         let button = icon_button(ui, Icon::Devices, label, elsewhere.is_some(), p);
         if button.clicked() {
@@ -228,7 +234,16 @@ impl RnrApp {
             Some(outputs) if outputs.is_empty() => {
                 menu_note(ui, "Abre Spotify en otro equipo para que aparezca.", p);
             }
-            Some(outputs) => {
+            Some(mut outputs) => {
+                // Mientras el menú está abierto, aparecen y desaparecen equipos.
+                let (id, now) = (ui.scope_id().with("outputs-refresh"), ui.input(|i| i.time));
+                if ui.data(|d| d.get_temp::<f64>(id)).is_none_or(|last| now - last > OUTPUTS_REFRESH) {
+                    ui.data_mut(|d| d.insert_temp(id, now));
+                    self.spotify.refresh_outputs();
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(OUTPUTS_REFRESH));
+                // Este equipo, el que suena, y luego el resto por nombre.
+                outputs.sort_by_cached_key(|o| (!o.is_this_app(), !o.active, o.name.to_lowercase()));
                 for output in outputs {
                     let name = if output.is_this_app() { "Este equipo" } else { &output.name };
                     if menu_item(ui, name, output.active, p) && !output.active {

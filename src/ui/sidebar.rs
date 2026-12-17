@@ -110,12 +110,17 @@ impl RnrApp {
     fn draw_library(&mut self, ui: &mut Ui, p: &Palette) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            let podcasts = self.spotify.library == LibraryStatus::Ready && !self.spotify.is_offline();
             for (tab, label) in [
                 (Tab::Playlists, "Listas"),
                 (Tab::Albums, "Álbumes"),
                 (Tab::Artists, "Artistas"),
+                (Tab::Podcasts, "Podcasts"),
                 (Tab::Folders, "Carpetas"),
             ] {
+                if tab == Tab::Podcasts && !podcasts {
+                    continue;
+                }
                 if chip(ui, label, self.tab == tab, p) {
                     self.tab = tab;
                 }
@@ -126,6 +131,7 @@ impl RnrApp {
             Tab::Playlists => self.draw_playlists(ui, p),
             Tab::Albums => self.draw_groups(ui, "Álbum", p),
             Tab::Artists => self.draw_groups(ui, "Artista", p),
+            Tab::Podcasts => self.draw_groups(ui, "Podcast", p),
             Tab::Folders => self.draw_groups(ui, "Carpeta", p),
         }
     }
@@ -262,13 +268,26 @@ impl RnrApp {
     }
 
     fn draw_groups(&mut self, ui: &mut Ui, kind: &'static str, p: &Palette) {
+        let (none, none_remote) = (Vec::new(), Vec::new());
         let groups = match kind {
             "Artista" => &self.artists,
             "Carpeta" => &self.folders,
+            "Podcast" => &none,
             _ => &self.albums,
         };
-        if groups.is_empty() {
-            empty(ui, "Tu música guardada aparece aquí.", p);
+        // Los de Spotify van después de los que están en este equipo.
+        let remote = match kind {
+            "Álbum" => &self.spotify.albums,
+            "Artista" => &self.spotify.artists,
+            "Podcast" => &self.spotify.shows,
+            _ => &none_remote,
+        };
+        if groups.is_empty() && remote.is_empty() {
+            let text = match kind {
+                "Podcast" => "Tus podcasts guardados aparecen aquí.",
+                _ => "Tu música guardada aparece aquí.",
+            };
+            empty(ui, text, p);
             return;
         }
         let current = match (self.page, &self.opened) {
@@ -277,24 +296,44 @@ impl RnrApp {
             }
             _ => None,
         };
-        let mut open = None;
+        let (mut open, mut open_remote) = (None, None);
         let playing: Vec<bool> = groups
             .iter()
-            .map(|g| self.plays(&PlayingFrom::Group(kind, g.title.clone(), g.detail.clone())))
+            .map(|g| (g.title.clone(), g.detail.clone()))
+            .chain(remote.iter().map(|r| (r.name.clone(), r.detail.clone())))
+            .map(|(title, detail)| self.plays(&PlayingFrom::Group(kind, title, detail)))
             .collect();
         let (grid, art) = (self.grid_library, &mut self.art);
-        media_list(ui, kind, grid, groups.len(), |ui, i, cell| {
-            let group = &groups[i];
-            let key = group.songs.iter().find_map(|s| s.art.as_deref());
-            let detail = match group.detail.as_str() {
-                "" => song_count(group.songs.len()),
-                detail => detail.to_owned(),
+        media_list(ui, kind, grid, groups.len() + remote.len(), |ui, i, cell| {
+            let Some(r) = i.checked_sub(groups.len()) else {
+                let group = &groups[i];
+                let key = group.songs.iter().find_map(|s| s.art.as_deref());
+                let detail = match group.detail.as_str() {
+                    "" => song_count(group.songs.len()),
+                    detail => detail.to_owned(),
+                };
+                let active = current == Some((group.title.as_str(), group.detail.as_str()));
+                if media(ui, cell, key, &group.title, &detail, active, playing[i], art, p).clicked() {
+                    open = Some(group.clone());
+                }
+                return;
             };
-            let active = current == Some((group.title.as_str(), group.detail.as_str()));
-            if media(ui, cell, key, &group.title, &detail, active, playing[i], art, p).clicked() {
-                open = Some(group.clone());
+            let item = &remote[r];
+            let active = current == Some((item.name.as_str(), item.detail.as_str()));
+            let detail = match (kind, item.detail.as_str()) {
+                ("Podcast", _) => "Podcast",
+                ("Artista", _) => "Artista en Spotify",
+                (_, "") => "Spotify",
+                (_, detail) => detail,
+            };
+            let key = item.art.as_deref();
+            if media(ui, cell, key, &item.name, detail, active, playing[i], art, p).clicked() {
+                open_remote = Some(item.clone());
             }
         });
+        if let Some(item) = open_remote {
+            self.open_remote(kind, &item);
+        }
         if let Some(group) = open {
             self.open_group(kind, &group);
         }
@@ -318,6 +357,7 @@ impl RnrApp {
                 name => name,
             };
             let status = match self.spotify.library {
+                _ if self.spotify.is_offline() => "Sin conexión",
                 LibraryStatus::Ready => "Spotify conectado",
                 LibraryStatus::NoClientId => "Conecta Spotify",
                 LibraryStatus::LoginPending => "Autoriza en el navegador",

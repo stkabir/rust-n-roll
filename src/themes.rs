@@ -78,6 +78,50 @@ pub const BUILT_IN: [(&str, Colors); 25] = [
     ("Cielo", colors(0xBBDDF8, 0xF1EAFC, 0x1B2F6E, 0x8A1C9C, 80)),
 ];
 
+/// Cuándo se usa cada tema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Sigue al sistema.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Qué tema va en el modo claro y cuál en el oscuro. Sin elegir, vale el
+/// tema predeterminado de la app.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub mode: Mode,
+    /// Nombre de un tema incluido o guardado.
+    pub light: Option<String>,
+    pub dark: Option<String>,
+}
+
+impl Appearance {
+    /// Colores del tema elegido para el modo vigente. `system_dark` es lo que
+    /// reporta el sistema; si no se sabe, no se cambia nada.
+    pub fn colors(&self, system_dark: Option<bool>, saved: &[Theme]) -> Option<Colors> {
+        let dark = match self.mode {
+            Mode::Light => false,
+            Mode::Dark => true,
+            Mode::System => system_dark?,
+        };
+        let name = if dark { &self.dark } else { &self.light };
+        find(name.as_deref()?, saved)
+    }
+}
+
+/// Los colores de un tema por su nombre.
+pub fn find(name: &str, saved: &[Theme]) -> Option<Colors> {
+    saved
+        .iter()
+        .find(|theme| theme.name == name)
+        .map(|theme| theme.colors)
+        .or_else(|| BUILT_IN.iter().find(|(other, _)| *other == name).map(|(_, colors)| *colors))
+}
+
 /// Tema guardado por el usuario.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Theme {
@@ -173,6 +217,22 @@ impl From<Colors> for HexColors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_mode_uses_its_chosen_theme_and_falls_back_to_the_default() {
+        let saved = [Theme { name: "Mío".into(), colors: BUILT_IN[5].1 }];
+        let mut look = Appearance { dark: Some("Mío".into()), ..Default::default() };
+        // Sin elegir el claro, o sin saber qué es el sistema: el predeterminado.
+        assert_eq!(look.colors(Some(false), &saved), None);
+        assert_eq!(look.colors(None, &saved), None);
+        assert_eq!(look.colors(Some(true), &saved), Some(BUILT_IN[5].1));
+        look.mode = Mode::Light;
+        look.light = Some("Menta".into());
+        assert_eq!(look.colors(Some(true), &saved), find("Menta", &saved));
+        // Un tema borrado cuenta como sin elegir.
+        look.light = Some("Borrado".into());
+        assert_eq!(look.colors(None, &saved), None);
+    }
 
     #[test]
     fn colors_can_be_written_in_several_ways() {

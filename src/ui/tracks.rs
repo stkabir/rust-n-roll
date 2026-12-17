@@ -365,7 +365,7 @@ impl RnrApp {
         let count = self.tracks.songs.len();
         ui.spacing_mut().item_spacing.x = 8.0;
         if play_button(ui, false, false, "Reproducir esta lista", p).clicked() && count > 0 {
-            action = Some(SongAction::Play(0));
+            action = Some(SongAction::Play(self.random_start(count)));
         }
         let shuffle = self.queue.shuffle();
         if icon_button(ui, Icon::Shuffle, "Reproducir en aleatorio", shuffle, p).clicked() && count > 0 {

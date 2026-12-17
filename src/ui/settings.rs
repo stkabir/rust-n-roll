@@ -23,7 +23,20 @@ impl RnrApp {
             section(ui, "Carpetas", p);
             self.draw_folders(ui, p);
             section(ui, "Spotify", p);
-            self.draw_spotify(ui, p);
+            let mut offline = self.spotify.is_offline();
+            if ui.checkbox(&mut offline, "Modo sin conexión").changed() {
+                self.set_offline(offline);
+            }
+            ui.colored_label(
+                p.muted,
+                "No se conecta a Spotify y solo suena tu música de este equipo. Las canciones                  de Spotify no suenan sin red, ni las de la caché: necesitan pedir su clave.",
+            );
+            if !self.spotify.is_offline() {
+                self.draw_spotify(ui, p);
+            }
+            if !self.spotify.is_offline() {
+                self.draw_spotify_cache(ui, p);
+            }
 
             section(ui, "Reproducción", p);
             ui.label("Mezclar el final de un archivo con el inicio del siguiente");
@@ -70,6 +83,37 @@ impl RnrApp {
             self.draw_about(ui, p);
             ui.add_space(16.0);
         });
+    }
+
+    /// Tope de la caché de audio de Spotify.
+    fn draw_spotify_cache(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(6.0);
+        ui.label("Guardar las canciones escuchadas para no volver a descargarlas");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (mb, label) in
+                [(0, "Sin caché"), (1024, "1 GB"), (2048, "2 GB"), (5120, "5 GB"), (10240, "10 GB")]
+            {
+                if chip(ui, label, self.spotify.cache_mb == mb, p) && self.spotify.cache_mb != mb {
+                    self.spotify.cache_mb = mb;
+                    self.save_config();
+                }
+            }
+        });
+        ui.colored_label(
+            p.muted,
+            "Se guardan cifradas y solo suenan aquí, con tu sesión. Si llega al tope, se borran              las más viejas. El cambio cuenta desde la próxima conexión.",
+        );
+        if ui.button("Vaciar caché").clicked() {
+            let dir = crate::spotify::device::audio_cache_dir(&crate::config::Config::dir());
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => self.notify("Caché de Spotify vaciada.".into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.notify("La caché ya estaba vacía.".into())
+                }
+                Err(err) => self.notify(format!("No se pudo vaciar la caché: {err}")),
+            }
+        }
     }
 
     /// Las escenas se crean y editan en Veeet; aquí solo se leen de su carpeta.

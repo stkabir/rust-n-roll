@@ -93,11 +93,17 @@ pub struct Config {
     pub window: WindowCfg,
     /// Segundos que se mezclan dos archivos seguidos; 0 = sin mezcla.
     pub crossfade: f32,
+    /// Tope en MB de la caché de audio de Spotify; 0 = sin caché.
+    pub spotify_cache_mb: u32,
+    /// Modo sin conexión: solo música de este equipo.
+    pub offline: bool,
     /// El archivo estaba dañado y se empezó con los valores de fábrica.
     #[serde(skip)]
     pub damaged: bool,
     /// Temas guardados por el usuario.
     pub themes: Vec<Theme>,
+    /// Qué tema va en el modo claro y cuál en el oscuro.
+    pub appearance: crate::themes::Appearance,
 }
 
 impl Default for Config {
@@ -126,8 +132,11 @@ impl Default for Config {
             eq: EqCfg::default(),
             window: WindowCfg::default(),
             crossfade: 0.0,
+            spotify_cache_mb: 2048,
+            offline: false,
             damaged: false,
             themes: Vec::new(),
+            appearance: Default::default(),
         }
     }
 }

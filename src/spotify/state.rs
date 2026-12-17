@@ -6,7 +6,9 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rspotify::model::{
-    FullTrack, Image, LibraryId, Page, PlayableItem, PlaylistId, SearchResult, SearchType, TrackId,
+    AdditionalType, FullEpisode, RepeatState, AlbumId, AlbumType, ArtistId, FullTrack, Image, LibraryId, Page, PlayableItem, PlaylistId,
+    SearchResult, SearchType, ShowId, SimplifiedArtist, SimplifiedEpisode, SimplifiedTrack,
+    TrackId,
 };
 use rspotify::prelude::*;
 use rspotify::{AuthCodePkceSpotify, ClientResult};
@@ -17,6 +19,8 @@ use crate::config::Config;
 use crate::song::Song;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Lanzamientos recientes que se juntan en la página de un artista.
+const ARTIST_RELEASES: u32 = 20;
 /// Tope por lista, para no encadenar peticiones sin fin.
 const MAX_ITEMS: usize = 3000;
 /// Fallas seguidas antes de dejar de saltar a la siguiente canción.
@@ -25,6 +29,14 @@ const MAX_FAILURES: u32 = 3;
 const ORDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// El volumen se envía cuando deja de moverse.
 const VOLUME_DELAY: Duration = Duration::from_millis(200);
+/// Cada cuánto se pregunta qué suena en el otro equipo.
+const REMOTE_POLL: Duration = Duration::from_secs(2);
+/// Tras mandar la música a otro equipo, Spotify tarda en reportarlo.
+const REMOTE_GRACE: Duration = Duration::from_secs(8);
+/// Lo que se ignora el volumen del otro equipo tras moverlo aquí.
+const REMOTE_VOLUME_HOLD: Duration = Duration::from_secs(3);
+/// Errores seguidos al consultar antes de dejar de seguir al otro equipo.
+const REMOTE_MAX_ERRORS: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryStatus {
@@ -52,6 +64,17 @@ pub struct RemotePlaylist {
     pub art: Option<String>,
 }
 
+/// Álbum guardado, artista seguido o podcast guardado. Su `uri` dice cuál es:
+/// `spotify:album:…`, `spotify:artist:…` o `spotify:show:…`.
+#[derive(Clone, Debug)]
+pub struct RemoteItem {
+    pub uri: String,
+    pub name: String,
+    /// El artista de un álbum; vacío en artistas y podcasts.
+    pub detail: String,
+    pub art: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub name: String,
@@ -70,6 +93,43 @@ impl Output {
     pub fn is_this_app(&self) -> bool {
         self.name == DEVICE_NAME
     }
+}
+
+/// Lo que se sabe de la música que suena en otro equipo de la cuenta.
+#[derive(Clone, Debug)]
+pub struct Remote {
+    pub device_id: String,
+    pub device_name: String,
+    pub song: Song,
+    pub playing: bool,
+    position_ms: u32,
+    since: Instant,
+    /// Volumen del otro equipo, en la misma escala que el de la app.
+    volume: u16,
+    pub shuffle: bool,
+    pub repeat: (bool, bool),
+}
+
+impl Remote {
+    /// Posición de ahora: lo último que dijo Spotify más lo que ha corrido.
+    pub fn position_ms(&self) -> u32 {
+        let elapsed = if self.playing { self.since.elapsed().as_millis() as u32 } else { 0 };
+        let end = (self.song.duration * 1000.0) as u32;
+        let now = self.position_ms.saturating_add(elapsed);
+        if end > 0 { now.min(end) } else { now }
+    }
+}
+
+/// Respuesta de `current_playback`, ya sin tipos de rspotify.
+struct RemoteSnapshot {
+    device_id: Option<String>,
+    device_name: String,
+    song: Option<Song>,
+    playing: bool,
+    position_ms: u32,
+    volume: Option<u16>,
+    shuffle: bool,
+    repeat: (bool, bool),
 }
 
 /// Lo que la app debe hacer tras un `poll`.
@@ -97,6 +157,12 @@ pub enum Update {
     Unavailable(bool),
     /// Se perdió la conexión mientras sonaba.
     Disconnected(String),
+    /// Otro equipo empezó esta canción.
+    Remote(Box<Song>),
+    /// Lo que sigue en el otro equipo.
+    RemoteQueue(Vec<Song>),
+    /// Ya no suena nada en el otro equipo, o volvió a esta app.
+    RemoteEnded,
     Notice(String),
 }
 
@@ -105,10 +171,17 @@ enum Fetch {
     LoggedIn,
     Liked(Vec<Song>),
     Playlists(Vec<RemotePlaylist>),
+    Albums(Vec<RemoteItem>),
+    Artists(Vec<RemoteItem>),
+    Shows(Vec<RemoteItem>),
     Playlist(String, Result<Vec<Song>, String>),
     Search(String, Vec<Song>),
     Profile(Profile),
     Outputs(Vec<Output>),
+    /// La música se mandó a otro equipo.
+    Transferred,
+    Remote(Result<Option<RemoteSnapshot>, String>),
+    RemoteQueue(Vec<Song>),
     /// No se pudo guardar o quitar esta canción de las favoritas.
     LikeErr(Song, bool),
     Notice(String),
@@ -146,6 +219,9 @@ pub struct Spotify {
     rx: mpsc::Receiver<Fetch>,
     pub liked: Vec<Song>,
     pub playlists: Vec<RemotePlaylist>,
+    pub albums: Vec<RemoteItem>,
+    pub artists: Vec<RemoteItem>,
+    pub shows: Vec<RemoteItem>,
     pub profile: Profile,
     /// `None` mientras se consultan.
     pub outputs: Option<Vec<Output>>,
@@ -171,12 +247,25 @@ pub struct Spotify {
     pub loading: bool,
     pub position_ms: u32,
     failures: u32,
+    /// Tope de la caché de audio en MB; 0 la apaga. Cuenta al conectar.
+    pub cache_mb: u32,
+    /// Sin conexión: no se habla con Spotify y sus listas no se ven.
+    offline: bool,
+    /// La música suena en otro equipo y la app la muestra y controla.
+    pub remote: Option<Remote>,
+    watching: Option<Instant>,
+    remote_poll_at: Instant,
+    remote_inflight: bool,
+    remote_errors: u32,
+    remote_volume_set: Option<Instant>,
 }
 
 impl Spotify {
     /// Recupera las sesiones guardadas, sin abrir el navegador.
-    pub fn new(client_id: Option<String>, volume: f32) -> Self {
+    pub fn new(client_id: Option<String>, volume: f32, cache_mb: u32, offline: bool) -> Self {
         let mut spotify = Self::disconnected(volume);
+        spotify.cache_mb = cache_mb;
+        spotify.offline = offline;
         if let Some(id) = client_id {
             spotify.set_client_id(id);
         }
@@ -200,6 +289,9 @@ impl Spotify {
             rx,
             liked: Vec::new(),
             playlists: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            shows: Vec::new(),
             profile: Profile::default(),
             outputs: None,
             playing: None,
@@ -216,6 +308,14 @@ impl Spotify {
             loading: false,
             position_ms: 0,
             failures: 0,
+            cache_mb: 0,
+            offline: false,
+            remote: None,
+            watching: None,
+            remote_poll_at: Instant::now(),
+            remote_inflight: false,
+            remote_errors: 0,
+            remote_volume_set: None,
         }
     }
 
@@ -232,6 +332,38 @@ impl Spotify {
         }
     }
 
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Entra o sale del modo sin conexión. Al entrar se cierra el reproductor
+    /// y se olvida lo traído de Spotify; al salir, se vuelve a pedir.
+    pub fn set_offline(&mut self, on: bool) {
+        if self.offline == on {
+            return;
+        }
+        if on {
+            self.stop();
+            self.shutdown();
+            self.offline = true;
+            self.playback = PlaybackStatus::Off;
+            self.liked.clear();
+            self.playlists.clear();
+            self.albums.clear();
+            self.artists.clear();
+            self.shows.clear();
+            self.outputs = None;
+        } else {
+            self.offline = false;
+            if self.library == LibraryStatus::Ready {
+                self.load_library();
+            }
+            if Device::has_credentials(&Config::dir()) {
+                self.connect(false);
+            }
+        }
+    }
+
     /// La fuente activa de la app es Spotify.
     pub fn is_active(&self) -> bool {
         self.playing.is_some()
@@ -241,6 +373,9 @@ impl Spotify {
 
     /// Corre una consulta en otro hilo; sus resultados llegan a `poll`.
     fn query(&self, f: impl FnOnce(&Api, &mpsc::Sender<Fetch>) + Send + 'static) {
+        if self.offline {
+            return;
+        }
         if let Some(api) = self.api.clone() {
             let tx = self.tx.clone();
             std::thread::spawn(move || f(&api, &tx));
@@ -269,6 +404,7 @@ impl Spotify {
     /// que las primeras aparezcan de inmediato.
     fn load_library(&mut self) {
         self.liked.clear();
+        self.load_collections();
         self.query(|api, tx| match api.call(|c| c.me()) {
             Ok(user) => {
                 let name = user.display_name.unwrap_or_default();
@@ -311,9 +447,73 @@ impl Spotify {
         });
     }
 
+    /// Álbumes, artistas y podcasts. Si falla alguno (por ejemplo, falta un
+    /// permiso de una sesión anterior), solo se queda sin esa sección.
+    fn load_collections(&self) {
+        self.query(|api, tx| {
+            let albums = all_pages(
+                |offset| api.call(|c| c.current_user_saved_albums_manual(None, Some(50), Some(offset))),
+                |_| {},
+            );
+            match albums {
+                Ok(items) => {
+                    let items = items
+                        .into_iter()
+                        .map(|a| RemoteItem {
+                            uri: a.album.id.uri(),
+                            detail: artist_names(&a.album.artists),
+                            art: pick_image(&a.album.images),
+                            name: a.album.name,
+                        })
+                        .collect();
+                    let _ = tx.send(Fetch::Albums(items));
+                }
+                Err(err) => log::warn!("Spotify: álbumes: {err}"),
+            }
+        });
+        self.query(|api, tx| match followed_artists(api) {
+            Ok(items) => {
+                let items = items
+                    .into_iter()
+                    .map(|a| RemoteItem {
+                        uri: a.id.uri(),
+                        art: pick_image(&a.images),
+                        name: a.name,
+                        detail: String::new(),
+                    })
+                    .collect();
+                let _ = tx.send(Fetch::Artists(items));
+            }
+            Err(err) => log::warn!("Spotify: artistas: {err}"),
+        });
+        self.query(|api, tx| {
+            let shows = all_pages(
+                |offset| api.call(|c| c.get_saved_show_manual(Some(50), Some(offset))),
+                |_| {},
+            );
+            match shows {
+                Ok(items) => {
+                    let items = items
+                        .into_iter()
+                        .map(|s| RemoteItem {
+                            uri: s.show.id.uri(),
+                            // Spotify ya no entrega quién lo publica.
+                            detail: String::new(),
+                            art: pick_image(&s.show.images),
+                            name: s.show.name,
+                        })
+                        .collect();
+                    let _ = tx.send(Fetch::Shows(items));
+                }
+                Err(err) => log::warn!("Spotify: podcasts: {err}"),
+            }
+        });
+    }
+
+    /// Canciones de una lista, un álbum, un artista o un podcast, según su URI.
     pub fn load_playlist(&self, uri: String) {
         self.query(move |api, tx| {
-            let songs = playlist_songs(api, &uri);
+            let songs = collection_songs(api, &uri);
             let _ = tx.send(Fetch::Playlist(uri, songs));
         });
     }
@@ -372,6 +572,11 @@ impl Spotify {
 
     pub fn load_outputs(&mut self) {
         self.outputs = None;
+        self.refresh_outputs();
+    }
+
+    /// Vuelve a consultar los equipos sin vaciar la lista que se ve.
+    pub fn refresh_outputs(&self) {
         self.query(|api, tx| {
             let _ = tx.send(match api.call(|c| c.device()) {
                 Ok(devices) => Fetch::Outputs(
@@ -391,10 +596,17 @@ impl Spotify {
     /// Manda la música a ese equipo.
     pub fn send_to(&self, output: Output) {
         self.query(move |api, tx| {
-            if let Err(err) = api.call(|c| c.transfer_playback(&output.id, Some(true))) {
-                log::warn!("Spotify: transferir: {err}");
-                let text = format!("No se pudo mandar la música a {}.", output.name);
-                let _ = tx.send(Fetch::Notice(text));
+            match api.call(|c| c.transfer_playback(&output.id, Some(true))) {
+                // Si vuelve a esta app, el reproductor propio se encarga.
+                Ok(()) if !output.is_this_app() => {
+                    let _ = tx.send(Fetch::Transferred);
+                }
+                Ok(()) => {}
+                Err(err) => {
+                    log::warn!("Spotify: transferir: {err}");
+                    let text = format!("No se pudo mandar la música a {}.", output.name);
+                    let _ = tx.send(Fetch::Notice(text));
+                }
             }
         });
     }
@@ -414,10 +626,12 @@ impl Spotify {
 
     /// Iguala el volumen de la app con el que ven los otros dispositivos.
     pub fn sync_volume(&mut self, volume: &mut f32) {
-        let Some((device, _)) = &self.device else {
-            return;
+        let far = self.remote.as_ref().map(|r| r.volume);
+        let remote = match (far, &self.device) {
+            (Some(far), _) => far,
+            (None, Some((device, _))) => device.volume(),
+            _ => return,
         };
-        let remote = device.volume();
         if remote != self.volume {
             self.volume = remote;
             self.next_volume.0 = remote;
@@ -429,8 +643,195 @@ impl Spotify {
             self.next_volume = (local, Instant::now());
         } else if local != self.volume && self.next_volume.1.elapsed() > VOLUME_DELAY {
             self.volume = local;
-            device.set_volume(local);
+            if far.is_some() {
+                self.remote_set_volume(local);
+            } else if let Some((device, _)) = &self.device {
+                device.set_volume(local);
+            }
         }
+    }
+
+    // ——— Música en otro equipo ———————————————————————————————————
+
+    /// Empieza a mostrar y controlar lo que suena en otro equipo.
+    pub fn watch_remote(&mut self) {
+        if self.api.is_none() || self.offline {
+            return;
+        }
+        self.watching = Some(Instant::now());
+        self.remote_poll_at = Instant::now();
+        self.remote_errors = 0;
+    }
+
+    /// Deja de seguir al otro equipo; lo que suene allá sigue sonando.
+    pub fn unwatch_remote(&mut self) {
+        self.watching = None;
+        self.remote = None;
+        self.remote_inflight = false;
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn poll_remote(&mut self) {
+        if self.watching.is_none() || self.remote_inflight || Instant::now() < self.remote_poll_at {
+            return;
+        }
+        self.remote_inflight = true;
+        self.remote_poll_at = Instant::now() + REMOTE_POLL;
+        self.query(|api, tx| {
+            let result = api
+                .call(|c| c.current_playback(None, Some(&[AdditionalType::Episode])))
+                .map(|playback| playback.map(snapshot))
+                .map_err(|err| err.to_string());
+            let _ = tx.send(Fetch::Remote(result));
+        });
+    }
+
+    /// Lo que sigue en el otro equipo.
+    fn load_remote_queue(&self) {
+        self.query(|api, tx| match api.call(|c| c.current_user_queue()) {
+            Ok(queue) => {
+                let songs = queue.queue.into_iter().take(MAX_ITEMS).filter_map(playable_song).collect();
+                let _ = tx.send(Fetch::RemoteQueue(songs));
+            }
+            Err(err) => log::warn!("Spotify: cola remota: {err}"),
+        });
+    }
+
+    /// Manda una orden al otro equipo y vuelve a preguntar pronto.
+    fn remote_command(
+        &mut self,
+        f: impl FnOnce(&AuthCodePkceSpotify, &str) -> ClientResult<()> + Send + 'static,
+    ) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let id = remote.device_id.clone();
+        self.remote_poll_at = Instant::now() + Duration::from_millis(600);
+        self.query(move |api, tx| {
+            if let Err(err) = api.call(|c| f(c, &id)) {
+                log::warn!("Spotify: control remoto: {err}");
+                let _ = tx.send(Fetch::Notice("No se pudo controlar el otro equipo.".into()));
+            }
+        });
+    }
+
+    pub fn remote_play(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            remote.playing = true;
+            remote.since = Instant::now();
+        }
+        self.remote_command(|c, id| c.resume_playback(Some(id), None));
+    }
+
+    pub fn remote_pause(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            remote.position_ms = remote.position_ms();
+            remote.playing = false;
+        }
+        self.remote_command(|c, id| c.pause_playback(Some(id)));
+    }
+
+    pub fn remote_next(&mut self) {
+        self.remote_command(|c, id| c.next_track(Some(id)));
+    }
+
+    pub fn remote_previous(&mut self) {
+        self.remote_command(|c, id| c.previous_track(Some(id)));
+    }
+
+    pub fn remote_seek(&mut self, position_ms: u32) {
+        if let Some(remote) = &mut self.remote {
+            remote.position_ms = position_ms;
+            remote.since = Instant::now();
+        }
+        let position = chrono::Duration::milliseconds(position_ms as i64);
+        self.remote_command(move |c, id| c.seek_track(position, Some(id)));
+    }
+
+    pub fn remote_shuffle(&mut self, on: bool) {
+        if let Some(remote) = &mut self.remote {
+            remote.shuffle = on;
+        }
+        self.remote_command(move |c, id| c.shuffle(on, Some(id)));
+    }
+
+    pub fn remote_repeat(&mut self, all: bool, one: bool) {
+        if let Some(remote) = &mut self.remote {
+            remote.repeat = (all, one);
+        }
+        let state = match (all, one) {
+            (_, true) => RepeatState::Track,
+            (true, _) => RepeatState::Context,
+            _ => RepeatState::Off,
+        };
+        self.remote_command(move |c, id| c.repeat(state, Some(id)));
+    }
+
+    fn remote_set_volume(&mut self, volume: u16) {
+        let percent = (volume as u32 * 100 / u16::MAX as u32) as u8;
+        if let Some(remote) = &mut self.remote {
+            remote.volume = volume;
+        }
+        self.remote_volume_set = Some(Instant::now());
+        self.remote_command(move |c, id| c.volume(percent, Some(id)));
+    }
+
+    /// Una consulta de `current_playback` llegó.
+    fn on_remote(&mut self, result: Result<Option<RemoteSnapshot>, String>) -> Option<Update> {
+        self.remote_inflight = false;
+        let since = self.watching?;
+        let snapshot = match result {
+            Ok(snapshot) => {
+                self.remote_errors = 0;
+                snapshot
+            }
+            Err(err) => {
+                log::warn!("Spotify: estado remoto: {err}");
+                self.remote_errors += 1;
+                if self.remote_errors < REMOTE_MAX_ERRORS {
+                    return None;
+                }
+                None
+            }
+        };
+        let valid = snapshot
+            .filter(|s| s.device_name != DEVICE_NAME && s.device_id.is_some() && s.song.is_some());
+        let Some(snap) = valid else {
+            // Justo después de mandarla, todavía no aparece.
+            if self.remote.is_none() && since.elapsed() < REMOTE_GRACE && self.remote_errors == 0 {
+                return None;
+            }
+            self.watching = None;
+            return self.remote.take().map(|_| Update::RemoteEnded);
+        };
+        let (song, device_id) = (snap.song?, snap.device_id?);
+        let changed = self.remote.as_ref().is_none_or(|r| r.song.id != song.id);
+        let held = self.remote_volume_set.is_some_and(|at| at.elapsed() < REMOTE_VOLUME_HOLD);
+        let volume = match (&self.remote, snap.volume) {
+            (Some(old), _) if held => old.volume,
+            (_, Some(volume)) => volume,
+            (Some(old), None) => old.volume,
+            (None, None) => self.volume,
+        };
+        self.remote = Some(Remote {
+            device_id,
+            device_name: snap.device_name,
+            song: song.clone(),
+            playing: snap.playing,
+            position_ms: snap.position_ms,
+            since: Instant::now(),
+            volume,
+            shuffle: snap.shuffle,
+            repeat: snap.repeat,
+        });
+        if changed {
+            self.load_remote_queue();
+            return Some(Update::Remote(Box::new(song)));
+        }
+        None
     }
 
     // ——— Reproducción —————————————————————————————————————————
@@ -439,7 +840,11 @@ impl Spotify {
     /// navegador si no hay credenciales guardadas.
     pub fn connect(&mut self, allow_login: bool) {
         self.shutdown();
-        match Device::start(&Config::dir(), allow_login, self.volume) {
+        if self.offline {
+            self.playback = PlaybackStatus::Off;
+            return;
+        }
+        match Device::start(&Config::dir(), allow_login, self.volume, self.cache_mb) {
             Ok(device) => {
                 self.device = Some(device);
                 self.playback = PlaybackStatus::Connecting;
@@ -631,6 +1036,7 @@ impl Spotify {
             updates.extend(self.on_device_event(event));
             updates.append(&mut self.later);
         }
+        self.poll_remote();
         let fetches: Vec<Fetch> = self.rx.try_iter().collect();
         for fetch in fetches {
             updates.extend(self.on_fetch(fetch));
@@ -659,6 +1065,21 @@ impl Spotify {
                 self.playback = PlaybackStatus::Failed(msg.clone());
                 return self.playing.take().map(|_| Update::Disconnected(msg));
             }
+            DeviceEvent::Reconnecting => {
+                return self.is_active().then(|| {
+                    Update::Notice("Se perdió la conexión con Spotify. Reconectando…".into())
+                });
+            }
+            DeviceEvent::Reconnected => {
+                // El reproductor vuelve a cargar la que sonaba, donde iba.
+                if self.releasing.is_none()
+                    && let Some(uri) = self.playing.clone()
+                {
+                    self.pending = Some((uri, Instant::now()));
+                    self.loading = true;
+                }
+                return None;
+            }
             DeviceEvent::Released => {
                 if self.releasing.take().is_some() {
                     return None;
@@ -681,6 +1102,8 @@ impl Spotify {
                 None
             }
             DeviceEvent::Playing(song, ms) => {
+                // Volvió a sonar aquí: ya no se sigue al otro equipo.
+                self.unwatch_remote();
                 if let Some((uri, since)) = &self.pending
                     && *uri != song.id
                     && since.elapsed() < ORDER_TIMEOUT
@@ -790,6 +1213,18 @@ impl Spotify {
                 self.playlists = playlists;
                 Some(Update::Library)
             }
+            Fetch::Albums(items) => {
+                self.albums = items;
+                Some(Update::Library)
+            }
+            Fetch::Artists(items) => {
+                self.artists = items;
+                Some(Update::Library)
+            }
+            Fetch::Shows(items) => {
+                self.shows = items;
+                Some(Update::Library)
+            }
             Fetch::Playlist(uri, songs) => Some(Update::Playlist(uri, songs)),
             Fetch::Search(text, songs) => Some(Update::Search(text, songs)),
             Fetch::Profile(profile) => {
@@ -800,6 +1235,13 @@ impl Spotify {
                 self.outputs = Some(outputs);
                 None
             }
+            Fetch::Transferred => {
+                self.watch_remote();
+                self.load_outputs();
+                None
+            }
+            Fetch::Remote(result) => self.on_remote(result),
+            Fetch::RemoteQueue(songs) => self.remote.is_some().then_some(Update::RemoteQueue(songs)),
             Fetch::LikeErr(song, like) => {
                 self.set_liked(&song, !like);
                 Some(Update::Notice("No se pudo cambiar tus favoritas en Spotify.".into()))
@@ -839,6 +1281,94 @@ fn all_pages<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn collection_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
+    if uri.starts_with("spotify:album:") {
+        album_songs(api, uri)
+    } else if uri.starts_with("spotify:artist:") {
+        artist_songs(api, uri)
+    } else if uri.starts_with("spotify:show:") {
+        show_songs(api, uri)
+    } else {
+        playlist_songs(api, uri)
+    }
+}
+
+fn album_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
+    let id = AlbumId::from_id_or_uri(uri).map_err(|err| err.to_string())?;
+    let album = api.call(|c| c.album(id.as_ref(), None)).map_err(|err| err.to_string())?;
+    let (artists, art) = (artist_names(&album.artists), pick_image(&album.images));
+    let tracks = all_pages(
+        |offset| api.call(|c| c.album_track_manual(id.as_ref(), None, Some(50), Some(offset))),
+        |_| {},
+    )?;
+    Ok(tracks
+        .into_iter()
+        .filter_map(|track| album_song(track, &album.name, &artists, art.clone()))
+        .collect())
+}
+
+/// Últimos lanzamientos del artista. Spotify quitó sus canciones más
+/// populares, así que se juntan las pistas de sus discos más recientes.
+fn artist_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
+    let id = ArtistId::from_id_or_uri(uri).map_err(|err| err.to_string())?;
+    let releases = api
+        .call(|c| {
+            let kinds = [AlbumType::Album, AlbumType::Single];
+            c.artist_albums_manual(id.as_ref(), kinds, None, Some(ARTIST_RELEASES), Some(0))
+        })
+        .map_err(|err| err.to_string())?;
+    let mut songs = Vec::new();
+    for album in releases.items {
+        let Some(album_id) = album.id else {
+            continue;
+        };
+        let (artists, art) = (artist_names(&album.artists), pick_image(&album.images));
+        match api.call(|c| c.album_track_manual(album_id.as_ref(), None, Some(50), Some(0))) {
+            Ok(page) => songs.extend(
+                page.items
+                    .into_iter()
+                    .filter_map(|track| album_song(track, &album.name, &artists, art.clone())),
+            ),
+            Err(err) => log::warn!("Spotify: pistas de {}: {err}", album.name),
+        }
+    }
+    Ok(songs)
+}
+
+fn show_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
+    let id = ShowId::from_id_or_uri(uri).map_err(|err| err.to_string())?;
+    let show = api.call(|c| c.get_a_show(id.as_ref(), None)).map_err(|err| err.to_string())?;
+    let art = pick_image(&show.images);
+    let episodes = all_pages(
+        |offset| {
+            api.call(|c| c.get_shows_episodes_manual(id.as_ref(), None, Some(50), Some(offset)))
+        },
+        |_| {},
+    )?;
+    Ok(episodes
+        .into_iter()
+        .map(|episode| episode_song(episode, &show.name, art.clone()))
+        .collect())
+}
+
+/// Artistas seguidos. Spotify los pagina con un cursor, no con posiciones.
+fn followed_artists(api: &Api) -> Result<Vec<rspotify::model::FullArtist>, String> {
+    let mut items = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = api
+            .call(|c| c.current_user_followed_artists(after.as_deref(), Some(50)))
+            .map_err(|err| err.to_string())?;
+        let next = page.cursors.and_then(|cursor| cursor.after);
+        let empty = page.items.is_empty();
+        items.extend(page.items);
+        match next {
+            Some(next) if !empty && items.len() < MAX_ITEMS => after = Some(next),
+            _ => return Ok(items),
+        }
+    }
+}
+
 fn playlist_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
     let id = PlaylistId::from_id_or_uri(uri).map_err(|err| err.to_string())?;
     let items = all_pages(
@@ -857,15 +1387,92 @@ fn playlist_songs(api: &Api, uri: &str) -> Result<Vec<Song>, String> {
         .collect())
 }
 
-fn to_song(track: FullTrack) -> Option<Song> {
-    let names = |artists: &[rspotify::model::SimplifiedArtist]| {
-        artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+fn snapshot(playback: rspotify::model::CurrentPlaybackContext) -> RemoteSnapshot {
+    let repeat = match playback.repeat_state {
+        RepeatState::Track => (false, true),
+        RepeatState::Context => (true, false),
+        RepeatState::Off => (false, false),
     };
+    RemoteSnapshot {
+        device_id: playback.device.id,
+        device_name: playback.device.name,
+        song: playback.item.and_then(playable_song),
+        playing: playback.is_playing,
+        position_ms: playback.progress.map_or(0, |p| p.num_milliseconds().max(0) as u32),
+        volume: playback.device.volume_percent.map(|v| (v.min(100) * u16::MAX as u32 / 100) as u16),
+        shuffle: playback.shuffle_state,
+        repeat,
+    }
+}
+
+fn playable_song(item: PlayableItem) -> Option<Song> {
+    match item {
+        PlayableItem::Track(track) => to_song(track),
+        PlayableItem::Episode(episode) => Some(full_episode_song(episode)),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+fn full_episode_song(episode: FullEpisode) -> Song {
+    let show = episode.show.name.clone();
+    Song {
+        id: episode.id.uri(),
+        artist: show.clone(),
+        artists: vec![show.clone()],
+        album: show,
+        art: pick_image(&episode.images).or_else(|| pick_image(&episode.show.images)),
+        title: episode.name,
+        duration: episode.duration.num_milliseconds() as f32 / 1000.0,
+        ..Default::default()
+    }
+}
+
+fn artist_names(artists: &[SimplifiedArtist]) -> String {
+    artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Pista de un álbum: el álbum y la portada vienen del álbum, no de la pista.
+fn album_song(
+    track: SimplifiedTrack,
+    album: &str,
+    album_artist: &str,
+    art: Option<String>,
+) -> Option<Song> {
     Some(Song {
         id: track.id?.uri(),
-        artist: names(&track.artists),
+        artist: artist_names(&track.artists),
         artists: track.artists.iter().map(|a| a.name.clone()).collect(),
-        album_artist: names(&track.album.artists),
+        album_artist: album_artist.to_owned(),
+        album: album.to_owned(),
+        art,
+        title: track.name,
+        track: Some(track.track_number),
+        duration: track.duration.num_milliseconds() as f32 / 1000.0,
+        quality: None,
+    })
+}
+
+/// Episodio de un podcast: el show va de artista y de álbum.
+fn episode_song(episode: SimplifiedEpisode, show: &str, show_art: Option<String>) -> Song {
+    Song {
+        id: episode.id.uri(),
+        artist: show.to_owned(),
+        artists: vec![show.to_owned()],
+        album: show.to_owned(),
+        art: pick_image(&episode.images).or(show_art),
+        title: episode.name,
+        duration: episode.duration.num_milliseconds() as f32 / 1000.0,
+        ..Default::default()
+    }
+}
+
+fn to_song(track: FullTrack) -> Option<Song> {
+    Some(Song {
+        id: track.id?.uri(),
+        artist: artist_names(&track.artists),
+        artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+        album_artist: artist_names(&track.album.artists),
         art: pick_image(&track.album.images),
         title: track.name,
         album: track.album.name,
@@ -950,6 +1557,107 @@ mod tests {
         assert!(!spotify.is_following());
         // Es la última: le toca a la app.
         assert!(!spotify.continues());
+    }
+
+    #[test]
+    fn album_track_takes_album_and_cover_from_the_album() {
+        let track: SimplifiedTrack = serde_json::from_str(
+            r#"{"artists":[{"name":"Ana","external_urls":{}},{"name":"Beto","external_urls":{}}],"disc_number":1,"duration_ms":61500,
+                "explicit":false,"external_urls":{},"id":"4uLU6hMCjMI75M1A2tKUQC","is_local":false,
+                "name":"Canción","track_number":3}"#,
+        )
+        .unwrap();
+        let song = album_song(track, "Disco", "Ana", Some("cover".into())).unwrap();
+        assert_eq!(song.id, "spotify:track:4uLU6hMCjMI75M1A2tKUQC");
+        assert_eq!((song.album.as_str(), song.album_artist.as_str()), ("Disco", "Ana"));
+        assert_eq!(song.artist, "Ana, Beto");
+        assert_eq!((song.art.as_deref(), song.track), (Some("cover"), Some(3)));
+        assert_eq!(song.duration, 61.5);
+    }
+
+    #[test]
+    fn episode_uses_the_show_as_artist_and_album() {
+        let episode: SimplifiedEpisode = serde_json::from_str(
+            r#"{"description":"","duration_ms":90000,"explicit":false,"external_urls":{},
+                "href":"","id":"512ojhOuo1ktJprKbVcKyQ","images":[],"is_externally_hosted":false,
+                "is_playable":true,"language":"es","languages":[],"name":"Episodio 1",
+                "release_date":"2025-01-01","release_date_precision":"day"}"#,
+        )
+        .unwrap();
+        let song = episode_song(episode, "Mi podcast", Some("cover".into()));
+        assert_eq!(song.id, "spotify:episode:512ojhOuo1ktJprKbVcKyQ");
+        assert_eq!((song.artist.as_str(), song.album.as_str()), ("Mi podcast", "Mi podcast"));
+        assert_eq!(song.art.as_deref(), Some("cover"));
+        assert_eq!(song.web_url().unwrap(), "https://open.spotify.com/episode/512ojhOuo1ktJprKbVcKyQ");
+    }
+
+    fn snap(device: &str, id: &str, playing: bool) -> Result<Option<RemoteSnapshot>, String> {
+        Ok(Some(RemoteSnapshot {
+            device_id: Some("dev".into()),
+            device_name: device.into(),
+            song: Some(song(id, id, 100)),
+            playing,
+            position_ms: 5_000,
+            volume: Some(u16::MAX / 2),
+            shuffle: false,
+            repeat: (false, false),
+        }))
+    }
+
+    #[test]
+    fn music_on_another_device_is_followed_until_it_ends_or_comes_back() {
+        let mut spotify = Spotify::disconnected(0.5);
+        spotify.watching = Some(Instant::now());
+        // Aún no aparece: se espera.
+        assert!(spotify.on_remote(Ok(None)).is_none());
+        assert!(spotify.watching.is_some());
+
+        assert!(matches!(spotify.on_remote(snap("Celular", "a", true)), Some(Update::Remote(s)) if s.id == "a"));
+        assert!(spotify.is_remote());
+        // La misma canción no avisa otra vez, pero sí actualiza el estado.
+        assert!(spotify.on_remote(snap("Celular", "a", false)).is_none());
+        assert!(!spotify.remote.as_ref().unwrap().playing);
+        assert!(matches!(spotify.on_remote(snap("Celular", "b", true)), Some(Update::Remote(s)) if s.id == "b"));
+
+        // Volvió a esta app: se deja de seguir.
+        assert!(matches!(spotify.on_remote(snap(DEVICE_NAME, "b", true)), Some(Update::RemoteEnded)));
+        assert!(!spotify.is_remote() && spotify.watching.is_none());
+    }
+
+    #[test]
+    fn offline_mode_drops_spotify_content_and_stops_asking() {
+        let mut spotify = own_run();
+        spotify.liked = vec![song("a", "a", 1)];
+        spotify.albums = vec![RemoteItem { uri: "x".into(), name: "x".into(), detail: String::new(), art: None }];
+        spotify.set_offline(true);
+        assert!(spotify.is_offline() && !spotify.is_active());
+        assert!(spotify.liked.is_empty() && spotify.albums.is_empty());
+        // Sin conexión, pedir una canción no conecta nada.
+        assert!(spotify.load(Run {
+            uris: vec!["a".into()],
+            index: 0,
+            repeat_all: false,
+            repeat_one: false,
+            shuffle: false,
+            seek_ms: 0,
+            start_playing: true,
+        })
+        .is_none());
+        assert_eq!(spotify.playback, PlaybackStatus::Off);
+    }
+
+    #[test]
+    fn a_reconnection_keeps_the_song_and_its_queue() {
+        let mut spotify = own_run();
+        spotify.on_device_event(playing("a"));
+        assert!(matches!(spotify.on_device_event(DeviceEvent::Reconnecting), Some(Update::Notice(_))));
+        assert!(spotify.is_playing("a"));
+        assert!(spotify.on_device_event(DeviceEvent::Reconnected).is_none());
+        assert!(spotify.loading);
+        assert!(matches!(spotify.on_device_event(playing("a")), Some(Update::Playing(_))));
+        assert!(!spotify.loading);
+        assert!(!spotify.is_following());
+        assert!(spotify.continues_with(Some(&song("b", "b", 1))));
     }
 
     #[test]

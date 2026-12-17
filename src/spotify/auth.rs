@@ -31,7 +31,10 @@ pub fn build_client(client_id: &str, cache_path: PathBuf) -> AuthCodePkceSpotify
             "user-read-email",
             "user-library-read",
             "user-library-modify",
+            "user-follow-read",
+            "user-read-playback-position",
             "user-read-playback-state",
+            "user-read-currently-playing",
             "user-modify-playback-state",
             "playlist-read-private",
             "playlist-read-collaborative"

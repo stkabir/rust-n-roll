@@ -3,9 +3,9 @@
 use eframe::egui::{self, pos2, vec2, Align, Id, Rect, Sense, Slider, Stroke, StrokeKind, Ui};
 
 use super::theme::{body, display, slider_colors, Palette};
-use super::widgets::{describe, paint_icon, text_in, Icon};
+use super::widgets::{chip, describe, paint_icon, text_in, Icon};
 use crate::app::RnrApp;
-use crate::themes::{color_hex, parse_color, Colors, Theme, BUILT_IN};
+use crate::themes::{color_hex, parse_color, Colors, Mode, Theme, BUILT_IN};
 
 const CARD: egui::Vec2 = egui::vec2(128.0, 70.0);
 
@@ -56,6 +56,8 @@ impl RnrApp {
             }
 
             ui.add_space(8.0);
+            self.draw_modes(ui, p);
+            ui.add_space(8.0);
             ui.label(egui::RichText::new("Tus colores").font(display(17.0)).color(p.mark));
             for (color, name, detail) in [
                 (&mut self.colors.columns, "Columnas", "Biblioteca, cola y barra inferior."),
@@ -78,6 +80,57 @@ impl RnrApp {
         // Guardar al soltar, no en cada paso mientras se arrastra.
         if self.colors != self.saved_colors && !ui.input(|i| i.pointer.any_down()) {
             self.saved_colors = self.colors;
+            self.save_config();
+        }
+    }
+
+    /// Qué tema va en el modo claro y cuál en el oscuro.
+    fn draw_modes(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.label(egui::RichText::new("Claro y oscuro").font(display(17.0)).color(p.mark));
+        let mut look = self.appearance.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (mode, label) in
+                [(Mode::System, "Como el sistema"), (Mode::Light, "Siempre claro"), (Mode::Dark, "Siempre oscuro")]
+            {
+                if chip(ui, label, look.mode == mode, p) {
+                    look.mode = mode;
+                }
+            }
+        });
+        let names: Vec<String> = BUILT_IN
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .chain(self.themes.iter().map(|theme| theme.name.clone()))
+            .collect();
+        for (label, choice) in
+            [("Tema en modo claro", &mut look.light), ("Tema en modo oscuro", &mut look.dark)]
+        {
+            ui.horizontal(|ui| {
+                // Un tema borrado cuenta como sin elegir.
+                let shown = choice.as_ref().filter(|name| names.contains(name)).cloned();
+                egui::ComboBox::from_id_salt(label)
+                    .width(190.0)
+                    .selected_text(shown.clone().unwrap_or_else(|| "Sin elegir".into()))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(shown.is_none(), "Sin elegir").clicked() {
+                            *choice = None;
+                        }
+                        for name in &names {
+                            if ui.selectable_label(shown.as_ref() == Some(name), name).clicked() {
+                                *choice = Some(name.clone());
+                            }
+                        }
+                    });
+                ui.label(label);
+            });
+        }
+        ui.colored_label(
+            p.muted,
+            "Sin elegir, ese modo usa el tema de arriba. Mientras un modo tenga tema,              los colores de abajo cambian el tema de arriba, no el que se ve.",
+        );
+        if look != self.appearance {
+            self.appearance = look;
             self.save_config();
         }
     }

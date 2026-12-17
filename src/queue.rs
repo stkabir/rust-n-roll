@@ -114,6 +114,11 @@ impl Queue {
         self.renumber();
     }
 
+    /// Enciende o apaga el aleatorio sin reordenar: el orden lo lleva otro equipo.
+    pub fn mark_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+    }
+
     /// Posición al azar en una lista de ese tamaño, que no puede ser 0.
     pub fn random(&mut self, len: usize) -> usize {
         self.rng.below(len)
