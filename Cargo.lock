@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "ndk"
-version = "0.9.3"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
 dependencies = [
@@ -4862,7 +4862,7 @@ version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
 dependencies = [
- "rand_chacha 0.9.3",
+ "rand_chacha 0.9.0",
  "rand_core 0.9.5",
 ]
 
@@ -4889,7 +4889,7 @@ dependencies = [
 
 [[package]]
 name = "rand_chacha"
-version = "0.9.3"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
 dependencies = [
@@ -5297,7 +5297,7 @@ dependencies = [
 
 [[package]]
 name = "rust-n-roll"
-version = "0.9.3"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6772,7 +6772,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "untrusted"
-version = "0.9.3"
+version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
