@@ -6,6 +6,7 @@ use super::theme::{display, Palette};
 use super::widgets::chip;
 use crate::app::{Page, RnrApp};
 use crate::scene_shuffle;
+use crate::update::{Status, RELEASES_URL};
 
 const AUTHOR: &str = "Stay True";
 const URL: &str = "https://staytruemx.com";
@@ -82,10 +83,49 @@ impl RnrApp {
                 self.page = Page::Themes;
             }
 
+            section(ui, "Actualizaciones", p);
+            self.draw_updates(ui, p);
+
             section(ui, "Acerca de", p);
             self.draw_about(ui, p);
             ui.add_space(16.0);
         });
+    }
+
+    /// Estado del actualizador y sus botones.
+    fn draw_updates(&mut self, ui: &mut Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        match self.update_status.clone() {
+            Status::Idle => {
+                ui.colored_label(p.muted, "Se buscan versiones nuevas al abrir la app.");
+            }
+            Status::Checking => {
+                ui.label("Buscando actualizaciones…");
+            }
+            Status::UpToDate => {
+                ui.label("Tienes la versión más reciente.");
+            }
+            Status::Downloading(tag) => {
+                ui.label(format!("Descargando la versión {tag}…"));
+            }
+            Status::Ready(tag) => {
+                ui.label(format!("La versión {tag} está lista."));
+                if ui.button("Reiniciar ahora").clicked() {
+                    self.restart_for_update(&ctx);
+                }
+                return;
+            }
+            Status::Failed(err) => {
+                ui.colored_label(p.danger, format!("No se pudo actualizar: {err}"));
+                if ui.link("Descargar a mano").clicked() {
+                    let _ = webbrowser::open(RELEASES_URL);
+                }
+            }
+        }
+        let busy = matches!(self.update_status, Status::Checking | Status::Downloading(_));
+        if ui.add_enabled(!busy, egui::Button::new("Buscar actualizaciones")).clicked() {
+            self.check_updates(true);
+        }
     }
 
     /// Bandeja, atajos globales e inicio con Windows.

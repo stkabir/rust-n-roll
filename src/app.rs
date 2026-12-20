@@ -33,6 +33,7 @@ use crate::ui::theme::{self, Palette};
 use crate::ui::tracks::Tracks;
 use crate::ui::widgets::Live;
 use crate::ui::COMPACT;
+use crate::update;
 use crate::watch::FolderWatcher;
 
 const TICK: Duration = Duration::from_millis(16);
@@ -54,6 +55,8 @@ const SCENES_SAVE_WAIT: Duration = Duration::from_millis(1500);
 const THEME_FADE: f32 = 0.35;
 /// Canciones que recuerda el historial.
 const MAX_RECENTS: usize = 100;
+/// Cada cuánto se buscan versiones nuevas, para la que vive en la bandeja.
+const UPDATE_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
 
 /// Página del centro, debajo del visor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +194,11 @@ pub struct RnrApp {
     system_rx: mpsc::Receiver<tray::Command>,
     /// Se pidió salir de verdad: cerrar ya no esconde la ventana.
     quitting: bool,
+    /// Actualizador: búsqueda en curso, estado, si la pidió el usuario y cuándo fue.
+    update_rx: Option<mpsc::Receiver<update::Event>>,
+    pub(crate) update_status: update::Status,
+    update_manual: bool,
+    update_checked: Instant,
     /// Consulta de red en curso y cuándo fue la última.
     net_probe: Option<mpsc::Receiver<bool>>,
     net_checked: Instant,
@@ -421,6 +429,10 @@ impl RnrApp {
             system_tx,
             system_rx,
             quitting: false,
+            update_rx: None,
+            update_status: update::Status::Idle,
+            update_manual: false,
+            update_checked: Instant::now(),
             net_probe: None,
             net_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
             auto_offline: false,
@@ -518,7 +530,79 @@ impl RnrApp {
             app.start_scan();
         }
         app.restart_watch();
+        // En desarrollo no se instala nada; solo se busca a mano.
+        if !cfg!(debug_assertions) {
+            app.check_updates(false);
+        }
         app
+    }
+
+    // ——— Actualizaciones ——————————————————————————————————————————
+
+    /// Busca una versión nueva y, si la hay, la instala para el próximo arranque.
+    pub(crate) fn check_updates(&mut self, manual: bool) {
+        let busy = matches!(
+            self.update_status,
+            update::Status::Checking | update::Status::Downloading(_) | update::Status::Ready(_)
+        );
+        if busy {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        update::spawn_check(tx);
+        self.update_rx = Some(rx);
+        self.update_status = update::Status::Checking;
+        self.update_manual = manual;
+        self.update_checked = Instant::now();
+    }
+
+    fn poll_updates(&mut self) {
+        if self.update_rx.is_none()
+            && !cfg!(debug_assertions)
+            && self.update_checked.elapsed() >= UPDATE_EVERY
+        {
+            self.check_updates(false);
+        }
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let events: Vec<_> = rx.try_iter().collect();
+        for event in events {
+            match event {
+                update::Event::UpToDate => {
+                    self.update_status = update::Status::UpToDate;
+                    self.update_rx = None;
+                    if self.update_manual {
+                        self.notify("Tienes la versión más reciente.".into());
+                    }
+                }
+                update::Event::Downloading(tag) => {
+                    self.update_status = update::Status::Downloading(tag);
+                }
+                update::Event::Ready(tag) => {
+                    self.notify(format!(
+                        "Se instaló la versión {tag}. Reinicia desde Ajustes para usarla."
+                    ));
+                    self.update_status = update::Status::Ready(tag);
+                    self.update_rx = None;
+                }
+                update::Event::Failed(err) => {
+                    log::warn!("Actualización: {err}");
+                    if self.update_manual {
+                        self.notify(format!("No se pudo actualizar: {err}"));
+                    }
+                    self.update_status = update::Status::Failed(err);
+                    self.update_rx = None;
+                }
+            }
+        }
+    }
+
+    /// Cierra de verdad y abre la versión instalada.
+    pub(crate) fn restart_for_update(&mut self, ctx: &egui::Context) {
+        update::RESTART.store(true, Ordering::Relaxed);
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// Muestra un aviso breve en la interfaz.
@@ -624,6 +708,7 @@ impl RnrApp {
         }
 
         self.poll_scan();
+        self.poll_updates();
         // Con un escaneo en curso, el cambio espera al siguiente.
         if self.scan_rx.is_none()
             && let Some(watch) = &mut self.folder_watch

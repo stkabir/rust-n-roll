@@ -19,6 +19,7 @@ mod taskbar;
 mod themes;
 mod tray;
 mod ui;
+mod update;
 mod watch;
 
 use eframe::egui;
@@ -37,6 +38,7 @@ fn main() -> eframe::Result {
         log::error!("PANIC: {info}");
     }));
 
+    update::cleanup();
     let cfg = config::Config::load();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -70,9 +72,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "Rust'n'Roll",
         native_options,
         Box::new(move |cc| Ok(Box::new(app::RnrApp::new(cc, cfg)))),
-    )
+    );
+    // Ya cerrada, para que la nueva no choque con los puertos de esta.
+    update::relaunch();
+    result
 }
