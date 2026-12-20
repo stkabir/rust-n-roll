@@ -104,6 +104,9 @@ impl RnrApp {
             if menu_item(ui, "Importar lista…", false, p) {
                 self.import_playlist();
             }
+            if !self.music_folders.is_empty() && menu_item(ui, "Actualizar biblioteca (F5)", false, p) {
+                self.rescan_library();
+            }
         });
     }
 
@@ -296,7 +299,7 @@ impl RnrApp {
             }
             _ => None,
         };
-        let (mut open, mut open_remote) = (None, None);
+        let (mut open, mut open_remote, mut rescan) = (None, None, false);
         let playing: Vec<bool> = groups
             .iter()
             .map(|g| (g.title.clone(), g.detail.clone()))
@@ -313,7 +316,15 @@ impl RnrApp {
                     detail => detail.to_owned(),
                 };
                 let active = current == Some((group.title.as_str(), group.detail.as_str()));
-                if media(ui, cell, key, &group.title, &detail, active, playing[i], art, p).clicked() {
+                let response = media(ui, cell, key, &group.title, &detail, active, playing[i], art, p);
+                if kind == "Carpeta" {
+                    menu(Popup::context_menu(&response), 150.0, p, |ui| {
+                        if menu_item(ui, "Volver a leer", false, p) {
+                            rescan = true;
+                        }
+                    });
+                }
+                if response.clicked() {
                     open = Some(group.clone());
                 }
                 return;
@@ -331,6 +342,9 @@ impl RnrApp {
                 open_remote = Some(item.clone());
             }
         });
+        if rescan {
+            self.rescan_library();
+        }
         if let Some(item) = open_remote {
             self.open_remote(kind, &item);
         }

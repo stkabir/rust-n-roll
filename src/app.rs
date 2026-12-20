@@ -33,6 +33,7 @@ use crate::ui::theme::{self, Palette};
 use crate::ui::tracks::Tracks;
 use crate::ui::widgets::Live;
 use crate::ui::COMPACT;
+use crate::watch::FolderWatcher;
 
 const TICK: Duration = Duration::from_millis(16);
 /// Ritmo en pausa: el visor se mueve despacio.
@@ -221,6 +222,8 @@ pub struct RnrApp {
     pub(crate) music_folders: Vec<String>,
     library: Option<library::Library>,
     scan_rx: Option<mpsc::Receiver<ScanEvent>>,
+    /// Avisa cuando cambian archivos en las carpetas de música.
+    folder_watch: Option<FolderWatcher>,
     pub(crate) scan_progress: Option<(usize, usize)>,
     pub(crate) library_dirty: bool,
     playlists_dirty: bool,
@@ -438,6 +441,7 @@ impl RnrApp {
             music_folders: config.music_folders,
             library,
             scan_rx: None,
+            folder_watch: None,
             scan_progress: None,
             library_dirty: true,
             playlists_dirty: false,
@@ -513,6 +517,7 @@ impl RnrApp {
         if !app.music_folders.is_empty() {
             app.start_scan();
         }
+        app.restart_watch();
         app
     }
 
@@ -619,6 +624,14 @@ impl RnrApp {
         }
 
         self.poll_scan();
+        // Con un escaneo en curso, el cambio espera al siguiente.
+        if self.scan_rx.is_none()
+            && let Some(watch) = &mut self.folder_watch
+            && watch.due()
+        {
+            watch.clear();
+            self.start_scan();
+        }
         self.poll_spotify();
         // Aleatorio y repetir se leen del otro equipo, donde también se cambian.
         if let Some(remote) = &self.spotify.remote {
@@ -1496,6 +1509,9 @@ impl RnrApp {
         if ctrl(Key::Comma) {
             self.open_settings();
         }
+        if pressed(Key::F5) {
+            self.rescan_library();
+        }
 
         // Mientras se escribe, los atajos de letras se desactivan.
         if ctx.egui_wants_keyboard_input() || self.picking.is_some() {
@@ -1946,8 +1962,24 @@ impl RnrApp {
         if !self.music_folders.contains(&folder) {
             self.music_folders.push(folder);
             self.save_config();
+            self.restart_watch();
         }
         self.start_scan();
+    }
+
+    /// Vuelve a leer las carpetas de música; solo lee lo que cambió.
+    pub(crate) fn rescan_library(&mut self) {
+        if self.music_folders.is_empty() {
+            self.notify("Agrega una carpeta de música primero.".into());
+        } else {
+            self.start_scan();
+        }
+    }
+
+    /// Vigila las carpetas de música de ahora.
+    pub(crate) fn restart_watch(&mut self) {
+        let folders: Vec<PathBuf> = self.music_folders.iter().map(PathBuf::from).collect();
+        self.folder_watch = if folders.is_empty() { None } else { FolderWatcher::new(&folders) };
     }
 
     /// Actualiza el índice. Sin carpetas, lo vacía.
@@ -1971,6 +2003,11 @@ impl RnrApp {
                 ScanEvent::Progress(done, total) => self.scan_progress = Some((done, total)),
                 ScanEvent::Done(added, removed) => {
                     log::info!("Escaneo listo: +{added} actualizadas, -{removed} quitadas");
+                    if added + removed > 0 {
+                        self.notify(format!(
+                            "Biblioteca actualizada: {added} nuevas o cambiadas, {removed} quitadas."
+                        ));
+                    }
                     self.library_dirty = true;
                     self.scan_rx = None;
                     self.scan_progress = None;

@@ -19,6 +19,7 @@ mod taskbar;
 mod themes;
 mod tray;
 mod ui;
+mod watch;
 
 use eframe::egui;
 

@@ -20,6 +20,7 @@ impl RnrApp {
             let folder = self.music_folders.remove(i);
             self.notify(format!("Se quitó {folder}. Tus archivos siguen ahí."));
             self.save_config();
+            self.restart_watch();
             self.start_scan();
         }
         ui.horizontal_wrapped(|ui| {
@@ -27,7 +28,7 @@ impl RnrApp {
                 self.add_music_folder();
             }
             if !self.music_folders.is_empty() && ui.button("Buscar música nueva").clicked() {
-                self.start_scan();
+                self.rescan_library();
             }
             if let Some((done, total)) = self.scan_progress {
                 ui.colored_label(p.muted, format!("{done} de {total}"));
