@@ -25,6 +25,8 @@ use crate::queue::{Queue, Repeat, Snapshot};
 use crate::smtc::{Smtc, SmtcCommand};
 use crate::song::{self, fold, Group, Song, Sort};
 use crate::taskbar::Taskbar;
+use crate::tray::{self, Hotkeys, Tray};
+use crate::spotify::device::PlayerOptions;
 use crate::spotify::{RemoteItem, Run, Spotify, SpotifyRing, Update};
 use crate::ui::songs::LIKED_ART;
 use crate::ui::theme::{self, Palette};
@@ -180,6 +182,19 @@ pub struct RnrApp {
     /// Segundos que se mezclan dos archivos seguidos.
     pub(crate) crossfade: f32,
     wants_play: bool,
+    /// Bandeja del sistema y atajos globales.
+    pub(crate) tray: Option<Tray>,
+    pub(crate) hotkeys: Option<Hotkeys>,
+    pub(crate) autostart: bool,
+    system_tx: mpsc::Sender<tray::Command>,
+    system_rx: mpsc::Receiver<tray::Command>,
+    /// Se pidió salir de verdad: cerrar ya no esconde la ventana.
+    quitting: bool,
+    /// Consulta de red en curso y cuándo fue la última.
+    net_probe: Option<mpsc::Receiver<bool>>,
+    net_checked: Instant,
+    /// El modo sin conexión lo puso la app por falta de red, no el usuario.
+    auto_offline: bool,
     /// La salida de audio está conectada a Spotify.
     spotify_output: Option<Arc<SpotifyRing>>,
     /// Arranque pendiente, mientras termina de sonar la canción anterior.
@@ -220,6 +235,8 @@ pub struct RnrApp {
     /// Resultados: primero la biblioteca; desde `found_split`, el catálogo.
     pub(crate) found: Vec<Song>,
     pub(crate) found_split: usize,
+    /// Álbumes, artistas y podcasts de Spotify que coinciden con la búsqueda.
+    pub(crate) found_items: Vec<(&'static str, RemoteItem)>,
     search_at: Option<Instant>,
     /// Releer las escenas: Veeet pudo cambiarlas mientras la ventana no
     /// tenía el foco.
@@ -294,6 +311,7 @@ pub struct RnrApp {
 
 impl RnrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: Config) -> Self {
+        let (system_tx, system_rx) = mpsc::channel();
         theme::install_fonts(&cc.egui_ctx);
 
         if let Some(render_state) = cc.wgpu_render_state.as_ref() {
@@ -375,13 +393,34 @@ impl RnrApp {
             scene_time: 0.0,
             scene_rect: egui::Rect::ZERO,
             queue: Queue::new(session, config.session_index),
-            spotify: Spotify::new(config.spotify_client_id, config.volume, config.spotify_cache_mb, config.offline),
+            spotify: Spotify::new(
+                config.spotify_client_id,
+                config.volume,
+                PlayerOptions {
+                    cache_mb: config.spotify_cache_mb,
+                    kbps: config.spotify_kbps,
+                    normalize: config.spotify_normalize,
+                },
+                config.offline,
+            ),
             file_duration: None,
             next_file: None,
             next_tx,
             next_rx,
             crossfade: config.crossfade,
             wants_play: false,
+            tray: config.tray.then(|| Tray::new(&cc.egui_ctx, system_tx.clone())).flatten(),
+            hotkeys: config
+                .global_hotkeys
+                .then(|| Hotkeys::new(&cc.egui_ctx, system_tx.clone()))
+                .flatten(),
+            autostart: config.autostart,
+            system_tx,
+            system_rx,
+            quitting: false,
+            net_probe: None,
+            net_checked: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
+            auto_offline: false,
             spotify_output: None,
             play_at: None,
             queue_edited: None,
@@ -411,6 +450,7 @@ impl RnrApp {
             search: String::new(),
             found: Vec::new(),
             found_split: 0,
+            found_items: Vec::new(),
             search_at: None,
             rescan_at: None,
             was_focused: true,
@@ -507,6 +547,7 @@ impl RnrApp {
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.1);
         self.last_tick = now;
         let hidden = ctx.input(|i| i.viewport().visible()) == Some(false);
+        self.poll_system(ctx);
 
         // Cualquier entrada de input retrasa el auto-ocultado de los controles.
         if ctx.input(|i| !i.events.is_empty()) {
@@ -579,6 +620,16 @@ impl RnrApp {
 
         self.poll_scan();
         self.poll_spotify();
+        // Aleatorio y repetir se leen del otro equipo, donde también se cambian.
+        if let Some(remote) = &self.spotify.remote {
+            self.queue.mark_shuffle(remote.shuffle);
+            self.queue.repeat = match remote.repeat {
+                (_, true) => Repeat::One,
+                (true, _) => Repeat::All,
+                _ => Repeat::Off,
+            };
+        }
+        self.poll_network();
         if self.queue_edited.is_some_and(|at| at.elapsed() >= QUEUE_SYNC_DELAY) {
             self.sync_spotify_queue();
         }
@@ -662,6 +713,98 @@ impl RnrApp {
     }
 
     // ——— Reproducción ————————————————————————————————————————————
+
+    /// Sin red, Spotify pasa solo a modo sin conexión y vuelve cuando regresa.
+    fn poll_network(&mut self) {
+        if let Some(rx) = &self.net_probe {
+            match rx.try_recv() {
+                Ok(online) => {
+                    self.net_probe = None;
+                    self.net_checked = Instant::now();
+                    if !online && !self.spotify.is_offline() {
+                        self.auto_offline = true;
+                        self.set_offline(true);
+                        self.notify("Sin conexión a internet: solo suena tu música de este equipo.".into());
+                    } else if online && self.auto_offline && self.spotify.is_offline() {
+                        self.auto_offline = false;
+                        self.set_offline(false);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.net_probe = None,
+            }
+        }
+        let failed = matches!(self.spotify.playback, crate::spotify::PlaybackStatus::Failed(_));
+        let wanted = (failed && !self.spotify.is_offline()) || (self.auto_offline && self.spotify.is_offline());
+        let wait = Duration::from_secs(if self.auto_offline { 15 } else { 30 });
+        if wanted && self.net_probe.is_none() && self.net_checked.elapsed() >= wait {
+            let (tx, rx) = mpsc::channel();
+            self.net_probe = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(has_internet());
+            });
+        }
+    }
+
+    /// Bandeja y atajos globales: lo que piden se hace aquí.
+    fn poll_system(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand as Cmd;
+        // Con la bandeja activa, cerrar solo esconde la ventana.
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(Cmd::CancelClose);
+            ctx.send_viewport_cmd(Cmd::Visible(false));
+        }
+        while let Ok(command) = self.system_rx.try_recv() {
+            match command {
+                tray::Command::Toggle => self.toggle_play(),
+                tray::Command::Next => self.skip_next(),
+                tray::Command::Previous => self.skip_prev(),
+                tray::Command::Show => {
+                    ctx.send_viewport_cmd(Cmd::Visible(true));
+                    ctx.send_viewport_cmd(Cmd::Minimized(false));
+                    ctx.send_viewport_cmd(Cmd::Focus);
+                }
+                tray::Command::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(Cmd::Close);
+                }
+            }
+        }
+    }
+
+    /// Activa o apaga el icono de la bandeja.
+    pub(crate) fn set_tray(&mut self, ctx: &egui::Context, on: bool) {
+        self.tray = if on { Tray::new(ctx, self.system_tx.clone()) } else { None };
+        if on && self.tray.is_none() {
+            self.notify("No se pudo crear el icono de la bandeja.".into());
+        }
+        self.save_config();
+    }
+
+    pub(crate) fn set_hotkeys(&mut self, ctx: &egui::Context, on: bool) {
+        self.hotkeys = None;
+        if on {
+            self.hotkeys = Hotkeys::new(ctx, self.system_tx.clone());
+            if self.hotkeys.is_none() {
+                self.notify("No se pudieron registrar los atajos globales.".into());
+            }
+        }
+        self.save_config();
+    }
+
+    pub(crate) fn set_autostart(&mut self, on: bool) {
+        match tray::set_autostart(on) {
+            Ok(()) => self.autostart = on,
+            Err(err) => self.notify(format!("No se pudo cambiar el inicio con Windows: {err}")),
+        }
+        self.save_config();
+    }
+
+    /// El usuario eligió el modo sin conexión: ya no lo cambia la red.
+    pub(crate) fn set_offline_by_user(&mut self, on: bool) {
+        self.auto_offline = false;
+        self.set_offline(on);
+    }
 
     /// Entra o sale del modo sin conexión.
     pub(crate) fn set_offline(&mut self, on: bool) {
@@ -1138,6 +1281,12 @@ impl RnrApp {
                             .extend(songs.into_iter().filter(|s| !known.contains(&s.id.as_str())));
                     }
                 }
+                Update::Origin(kind, item) => self.open_remote(kind, &item),
+                Update::SearchItems(text, items) => {
+                    if text == self.search.trim() {
+                        self.found_items = items;
+                    }
+                }
                 Update::Playing(song) => self.on_spotify_playing(*song),
                 Update::Paused => {
                     if let Some(engine) = &self.engine {
@@ -1422,6 +1571,13 @@ impl RnrApp {
         self.folders = song::folders(&local);
         self.songs = song::merge(local.into_iter().chain(self.spotify.liked.iter().cloned()));
         self.albums = song::albums(&self.songs);
+        // Un álbum guardado en Spotify ya trae todas sus pistas: no repetir el
+        // que solo sale de las canciones favoritas.
+        let saved: std::collections::HashSet<String> =
+            self.spotify.albums.iter().map(|album| fold(&album.name)).collect();
+        self.albums.retain(|group| {
+            !(group.songs.iter().all(Song::is_spotify) && saved.contains(&fold(&group.title)))
+        });
         self.artists = song::artists(&self.songs);
         self.rebuild_playlists();
         self.tracks.refresh();
@@ -1509,6 +1665,7 @@ impl RnrApp {
     pub(crate) fn search_changed(&mut self) {
         self.found.clear();
         self.found_split = 0;
+        self.found_items.clear();
         self.filter_library();
         let long_enough = self.search.trim().chars().count() >= 2;
         self.search_at = long_enough.then(|| Instant::now() + SEARCH_DELAY);
@@ -1543,7 +1700,17 @@ impl RnrApp {
     }
 
     /// Abre el álbum de una canción, si está en la biblioteca.
+    pub(crate) fn open_artist_of(&mut self, song: &Song) {
+        if song.is_spotify() && !self.spotify.is_offline() {
+            self.spotify.find_origin(song.id.clone(), true);
+        }
+    }
+
     pub(crate) fn open_album_of(&mut self, song: &Song) {
+        if song.is_spotify() && !self.spotify.is_offline() {
+            self.spotify.find_origin(song.id.clone(), false);
+            return;
+        }
         let has_song = |a: &&Group| a.songs.iter().any(|s| s.id == song.id);
         if let Some(album) = self.albums.iter().find(has_song).cloned() {
             self.open_group("Álbum", &album);
@@ -1963,8 +2130,13 @@ impl RnrApp {
             pins: self.pins.clone(),
             animate: self.animate,
             crossfade: self.crossfade,
-            spotify_cache_mb: self.spotify.cache_mb,
+            spotify_cache_mb: self.spotify.options.cache_mb,
+            spotify_kbps: self.spotify.options.kbps,
+            spotify_normalize: self.spotify.options.normalize,
             offline: self.spotify.is_offline(),
+            tray: self.tray.is_some(),
+            global_hotkeys: self.hotkeys.is_some(),
+            autostart: self.autostart,
             damaged: false,
             mini_sidebar: self.mini_sidebar,
             keep_title: self.keep_title,
@@ -2011,6 +2183,16 @@ impl eframe::App for RnrApp {
         self.save_session();
         self.spotify.close();
     }
+}
+
+/// ¿Hay salida a internet? Abre una conexión al servicio de Spotify.
+fn has_internet() -> bool {
+    use std::net::ToSocketAddrs;
+    ("apresolve.spotify.com", 443)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addrs| addrs.next())
+        .is_some_and(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(4)).is_ok())
 }
 
 /// Deja sonando el anillo de Spotify, sin reiniciarlo si ya estaba conectado.

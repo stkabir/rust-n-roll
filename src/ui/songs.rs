@@ -23,6 +23,7 @@ pub enum SongAction {
     /// Elegir una lista para agregarla.
     AddToList(usize),
     OpenAlbum(usize),
+    OpenArtist(usize),
     Remove(usize),
     Move(usize, usize),
 }
@@ -173,10 +174,23 @@ fn song_menu(ui: &mut Ui, song: &Song, i: usize, place: Place, p: &Palette) -> O
     if !song.album.is_empty() && song.album != UNKNOWN && menu_item(ui, "Ver álbum", false, p) {
         action = Some(SongAction::OpenAlbum(i));
     }
-    if let Some(url) = song.web_url()
-        && menu_item(ui, "Abrir en Spotify", false, p)
-    {
-        let _ = webbrowser::open(&url);
+    if song.is_spotify() && menu_item(ui, "Ver artista", false, p) {
+        action = Some(SongAction::OpenArtist(i));
+    }
+    if let Some(url) = song.web_url() {
+        if menu_item(ui, "Abrir en Spotify", false, p) {
+            let _ = webbrowser::open(&url);
+        }
+        if menu_item(ui, "Copiar enlace", false, p) {
+            ui.ctx().copy_text(url);
+        }
+    }
+    if menu_item(ui, "Copiar título y artista", false, p) {
+        let text = match song.artist_label() {
+            "" => song.title.clone(),
+            artist => format!("{artist} - {}", song.title),
+        };
+        ui.ctx().copy_text(text);
     }
     if let Some(quality) = &song.quality {
         menu_line(ui, p);
@@ -342,6 +356,7 @@ impl RnrApp {
             }
             SongAction::AddToList(i) => self.pick_playlist(vec![songs[i].clone()]),
             SongAction::OpenAlbum(i) => self.open_album_of(&songs[i]),
+            SongAction::OpenArtist(i) => self.open_artist_of(&songs[i]),
             SongAction::Remove(i) => {
                 self.queue.remove(i);
                 self.queue_changed();

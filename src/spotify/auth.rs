@@ -37,7 +37,9 @@ pub fn build_client(client_id: &str, cache_path: PathBuf) -> AuthCodePkceSpotify
             "user-read-currently-playing",
             "user-modify-playback-state",
             "playlist-read-private",
-            "playlist-read-collaborative"
+            "playlist-read-collaborative",
+            "playlist-modify-public",
+            "playlist-modify-private"
         ),
         ..Default::default()
     };

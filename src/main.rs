@@ -17,6 +17,7 @@ mod song;
 mod spotify;
 mod taskbar;
 mod themes;
+mod tray;
 mod ui;
 
 use eframe::egui;
@@ -47,6 +48,8 @@ fn main() -> eframe::Result {
         // Siempre abre maximizada; el tamaño guardado es para restaurar.
         .with_maximized(true)
         .with_decorations(false)
+        // Al abrir con Windows (`--tray`) la ventana empieza escondida.
+        .with_visible(!(cfg.tray && std::env::args().any(|arg| arg == "--tray")))
         .with_taskbar(true);
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),

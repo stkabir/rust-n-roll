@@ -21,7 +21,7 @@ use librespot_core::session::Session;
 use librespot_core::SpotifyUri;
 use librespot_metadata::audio::{AudioItem, UniqueFields};
 use librespot_playback::audio_backend::{Sink, SinkResult};
-use librespot_playback::config::{Bitrate, PlayerConfig};
+use librespot_playback::config::{Bitrate, NormalisationMethod, PlayerConfig};
 use librespot_playback::convert::Converter;
 use librespot_playback::decoder::AudioPacket;
 use librespot_playback::mixer::{Mixer, MixerConfig, NoOpVolume};
@@ -30,6 +30,33 @@ use tokio::sync::mpsc as async_mpsc;
 
 use super::auth;
 use crate::song::Song;
+
+/// Ajustes del reproductor que se fijan al conectar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerOptions {
+    /// Tope de la caché de audio en MB; 0 la apaga.
+    pub cache_mb: u32,
+    /// Calidad en kbps: 96, 160 o 320.
+    pub kbps: u16,
+    /// Baja las canciones fuertes al nivel de las demás.
+    pub normalize: bool,
+}
+
+impl Default for PlayerOptions {
+    fn default() -> Self {
+        Self { cache_mb: 2048, kbps: 320, normalize: false }
+    }
+}
+
+impl PlayerOptions {
+    fn bitrate(self) -> Bitrate {
+        match self.kbps {
+            96 => Bitrate::Bitrate96,
+            160 => Bitrate::Bitrate160,
+            _ => Bitrate::Bitrate320,
+        }
+    }
+}
 
 /// Nombre con el que otros dispositivos ven a la app.
 pub const DEVICE_NAME: &str = "Rust'n'Roll";
@@ -227,13 +254,12 @@ pub struct Device {
 
 impl Device {
     /// Conecta en segundo plano. Sin credenciales guardadas abre el navegador,
-    /// salvo que `allow_login` sea falso. `cache_mb` es el tope de la caché de
-    /// audio; 0 la apaga.
+    /// salvo que `allow_login` sea falso.
     pub fn start(
         config_dir: &Path,
         allow_login: bool,
         volume: u16,
-        cache_mb: u32,
+        options: PlayerOptions,
     ) -> anyhow::Result<(Device, mpsc::Receiver<DeviceEvent>)> {
         let (event_tx, event_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = async_mpsc::unbounded_channel();
@@ -241,8 +267,9 @@ impl Device {
         let volume = Arc::new(AtomicU16::new(volume));
         let setup = Setup {
             credentials_dir: credentials_dir(config_dir),
-            audio_cache: (cache_mb > 0)
-                .then(|| (audio_cache_dir(config_dir), u64::from(cache_mb) * 1024 * 1024)),
+            audio_cache: (options.cache_mb > 0)
+                .then(|| (audio_cache_dir(config_dir), u64::from(options.cache_mb) * 1024 * 1024)),
+            options,
             device_id: device_id(config_dir),
             allow_login,
             ring: ring.clone(),
@@ -359,6 +386,7 @@ struct Setup {
     credentials_dir: PathBuf,
     /// Carpeta de la caché de audio y su tope en bytes; `None` sin caché.
     audio_cache: Option<(PathBuf, u64)>,
+    options: PlayerOptions,
     device_id: String,
     allow_login: bool,
     ring: Arc<SpotifyRing>,
@@ -810,10 +838,10 @@ async fn connect(
     let session = Session::new(config, Some(cache.clone()));
     let player_config = PlayerConfig {
         position_update_interval: Some(Duration::from_millis(500)),
-        // La mejor calidad que da Spotify Premium (Ogg Vorbis 320 kbps).
-        bitrate: Bitrate::Bitrate320,
-        // Cada canción suena a su volumen original.
-        normalisation: false,
+        bitrate: setup.options.bitrate(),
+        normalisation: setup.options.normalize,
+        // Este método solo baja el volumen, sin comprimir.
+        normalisation_method: NormalisationMethod::Basic,
         ..Default::default()
     };
     let ring = setup.ring.clone();
@@ -955,7 +983,7 @@ mod tests {
         )
         .try_init();
         let dir = crate::config::Config::dir();
-        let (device, events) = Device::start(&dir, false, u16::MAX / 2, 0).unwrap();
+        let (device, events) = Device::start(&dir, false, u16::MAX / 2, PlayerOptions::default()).unwrap();
         let id = crate::config::Config::load().spotify_client_id.expect("sin client id");
         let client = auth::build_client(&id, dir.join("token.json"));
         let api = auth::restore_token(&client);
@@ -989,7 +1017,7 @@ mod tests {
             env_logger::Env::default().default_filter_or("info,librespot=debug"),
         )
         .try_init();
-        let (device, events) = Device::start(&crate::config::Config::dir(), false, u16::MAX / 2, 0).unwrap();
+        let (device, events) = Device::start(&crate::config::Config::dir(), false, u16::MAX / 2, PlayerOptions { cache_mb: 0, ..Default::default() }).unwrap();
         let engine = crate::engine::Engine::new().unwrap();
         engine.set_volume(0.0);
 

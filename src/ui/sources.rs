@@ -50,7 +50,14 @@ impl RnrApp {
                 if let LibraryStatus::Failed(msg) = status {
                     ui.colored_label(p.danger, format!("No se pudo abrir tu biblioteca: {msg}"));
                 }
-                ui.label("Inicia sesión para sumar tus canciones y listas. Requiere Premium.");
+                if self.spotify.needs_permissions {
+                    ui.colored_label(
+                        p.danger,
+                        "Spotify necesita permisos nuevos (álbumes, artistas, podcasts y otros                          dispositivos). Inicia sesión otra vez para dárselos.",
+                    );
+                } else {
+                    ui.label("Inicia sesión para sumar tus canciones y listas. Requiere Premium.");
+                }
                 if ui.button("Iniciar sesión").clicked() {
                     self.spotify.login();
                 }
@@ -62,7 +69,7 @@ impl RnrApp {
                 ui.label("Conectado.");
                 return;
             }
-            PlaybackStatus::Connecting => {
+            PlaybackStatus::Connecting | PlaybackStatus::Reconnecting => {
                 ui.label("Conectando…");
                 return;
             }

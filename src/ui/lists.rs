@@ -7,7 +7,7 @@ use eframe::egui::{self, vec2, Id, Key, Ui};
 
 use super::theme::{display, visuals, Palette};
 use super::widgets::{menu_item, menu_line, menu_note};
-use crate::app::{PlaylistSource, RnrApp};
+use crate::app::{song_count, PlaylistSource, RnrApp};
 use crate::song::Song;
 
 impl RnrApp {
@@ -28,6 +28,8 @@ impl RnrApp {
             .inner_margin(12);
         let mut create = false;
         let mut chosen = None;
+        let mut chosen_remote: Option<(String, String)> = None;
+        let has_spotify = songs.iter().any(Song::is_spotify);
         let modal = egui::Modal::new(Id::unique("playlist-picker")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width(300.0);
             *ui.visuals_mut() = visuals(p);
@@ -40,11 +42,21 @@ impl RnrApp {
             egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
                 let mut any = false;
                 for list in &self.playlists {
-                    if let PlaylistSource::File(path) = &list.source {
-                        any = true;
-                        if menu_item(ui, &list.name, false, p) {
-                            chosen = Some((list.name.clone(), path.clone()));
+                    match &list.source {
+                        PlaylistSource::File(path) => {
+                            any = true;
+                            if menu_item(ui, &list.name, false, p) {
+                                chosen = Some((list.name.clone(), path.clone()));
+                            }
                         }
+                        // Solo canciones de Spotify caben en una lista de Spotify.
+                        PlaylistSource::Spotify(uri) if has_spotify && self.spotify.can_edit(uri) => {
+                            any = true;
+                            if menu_item(ui, &format!("{} (Spotify)", list.name), false, p) {
+                                chosen_remote = Some((list.name.clone(), uri.clone()));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if !any {
@@ -54,6 +66,16 @@ impl RnrApp {
         });
         if let Some((name, path)) = chosen {
             self.add_to_playlist(&name, &path, songs);
+        } else if let Some((name, uri)) = chosen_remote {
+            let ids: Vec<String> =
+                songs.iter().filter(|s| s.id.starts_with("spotify:track:")).map(|s| s.id.clone()).collect();
+            let skipped = songs.len() - ids.len();
+            self.spotify.add_to_playlist(uri, ids.clone());
+            let mut text = format!("{} en \"{name}\".", song_count(ids.len()));
+            if skipped > 0 {
+                text.push_str(&format!(" {skipped} no son de Spotify y no se agregaron."));
+            }
+            self.notify(text);
         } else if !(create && self.create_playlist(&songs)) && !modal.should_close() {
             self.picking = Some(songs);
         }

@@ -54,6 +54,8 @@ struct Header {
     from: Page,
     /// Lista guardada en este equipo, que se puede borrar.
     file: Option<std::path::PathBuf>,
+    /// Lista de Spotify que puedes cambiar.
+    remote: Option<String>,
 }
 
 /// Posición de cada columna dentro de una fila.
@@ -122,6 +124,14 @@ impl RnrApp {
                     Some(PlaylistSource::File(path)) => Some(path.clone()),
                     _ => None,
                 },
+                remote: match &opened.source {
+                    Some(PlaylistSource::Spotify(uri))
+                        if opened.kind == "Lista" && self.spotify.can_edit(uri) =>
+                    {
+                        Some(uri.clone())
+                    }
+                    _ => None,
+                },
             },
             (Page::Opened, None) => {
                 self.page = Page::Home;
@@ -134,14 +144,26 @@ impl RnrApp {
                 art: None,
                 from: Page::Home,
                 file: None,
+                remote: None,
             },
         };
         let loading = self.page == Page::Opened
             && self.opened.as_ref().is_some_and(|opened| opened.songs.is_none());
 
-        let place = if header.file.is_some() { Place::List } else { Place::Library };
+        let place = if header.file.is_some() || header.remote.is_some() {
+            Place::List
+        } else {
+            Place::Library
+        };
         // Arrastrar solo tiene sentido en el orden guardado y con todo a la vista.
+        let whole = match (&header.remote, &self.opened) {
+            (Some(uri), Some(opened)) => {
+                self.spotify.is_complete(uri, opened.songs.as_ref().map_or(0, Vec::len))
+            }
+            _ => true,
+        };
         let movable = place == Place::List
+            && whole
             && self.sort.key == SortKey::Original
             && !self.sort.reversed
             && self.tracks.filter.trim().is_empty();
@@ -201,6 +223,18 @@ impl RnrApp {
                 });
             });
         match (action, &header.file) {
+            (Some(SongAction::Remove(i)), None) if header.remote.is_some() => {
+                let song = self.tracks.songs[i].clone();
+                if let Some(uri) = &header.remote {
+                    self.spotify.remove_from_playlist(uri.clone(), song.id);
+                    self.notify(format!("Se quitó \"{}\".", song.title));
+                }
+            }
+            (Some(SongAction::Move(from, to)), None) if header.remote.is_some() => {
+                if let Some(uri) = &header.remote {
+                    self.spotify.move_in_playlist(uri.clone(), from, to);
+                }
+            }
             (Some(SongAction::Remove(i)), Some(path)) => {
                 let song = self.tracks.songs[i].clone();
                 self.remove_from_playlist(path, &song, i);

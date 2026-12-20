@@ -1,10 +1,10 @@
 //! Páginas del centro: inicio, búsqueda, canciones y la lista abierta.
 
-use eframe::egui::{self, Key, Ui};
+use eframe::egui::{self, vec2, Key, Ui};
 
 use super::songs::{song_list, SongList};
 use super::theme::{body, display, Palette};
-use super::widgets::{empty, icon_button, Icon};
+use super::widgets::{chip, empty, icon_button, Icon};
 use crate::app::{Page, RnrApp};
 use crate::spotify::LibraryStatus;
 
@@ -149,7 +149,27 @@ impl RnrApp {
             empty(ui, "Escribe una canción, un artista o un álbum.", p);
             return;
         }
-        if self.found.is_empty() {
+        let mut open = None;
+        if !self.found_items.is_empty() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for (kind, item) in &self.found_items {
+                    let label = match item.detail.as_str() {
+                        "" => format!("{kind}: {}", item.name),
+                        by => format!("{kind}: {} · {by}", item.name),
+                    };
+                    if chip(ui, &label, false, p) {
+                        open = Some((*kind, item.clone()));
+                    }
+                }
+            });
+        }
+        if let Some((kind, item)) = open {
+            self.open_remote(kind, &item);
+            return;
+        }
+        if self.found.is_empty() && self.found_items.is_empty() {
             empty(ui, "No hay canciones con ese nombre.", p);
             return;
         }

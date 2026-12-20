@@ -95,8 +95,18 @@ pub struct Config {
     pub crossfade: f32,
     /// Tope en MB de la caché de audio de Spotify; 0 = sin caché.
     pub spotify_cache_mb: u32,
+    /// Calidad de Spotify en kbps: 96, 160 o 320.
+    pub spotify_kbps: u16,
+    /// Normalizar el volumen de las canciones de Spotify.
+    pub spotify_normalize: bool,
     /// Modo sin conexión: solo música de este equipo.
     pub offline: bool,
+    /// Cerrar la ventana la deja en la bandeja del sistema.
+    pub tray: bool,
+    /// Ctrl+Alt+Espacio, →, ← funcionan con la ventana en segundo plano.
+    pub global_hotkeys: bool,
+    /// Se abre al iniciar sesión en Windows, en la bandeja.
+    pub autostart: bool,
     /// El archivo estaba dañado y se empezó con los valores de fábrica.
     #[serde(skip)]
     pub damaged: bool,
@@ -133,7 +143,12 @@ impl Default for Config {
             window: WindowCfg::default(),
             crossfade: 0.0,
             spotify_cache_mb: 2048,
+            spotify_kbps: 320,
+            spotify_normalize: false,
             offline: false,
+            tray: false,
+            global_hotkeys: false,
+            autostart: false,
             damaged: false,
             themes: Vec::new(),
             appearance: Default::default(),

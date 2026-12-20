@@ -70,7 +70,7 @@ impl RnrApp {
         let full = ui.max_rect();
         if self.karaoke {
             self.draw_karaoke(ui, full);
-            self.draw_notice(ui, full, p);
+            self.draw_notice(ui, full, p, 16.0);
             return;
         }
         let compact = full.width() < COMPACT;
@@ -160,7 +160,8 @@ impl RnrApp {
             window::resize_edges(ui, full);
         }
         self.draw_playlist_picker(ui, p);
-        self.draw_notice(ui, center, p);
+        let banner = self.draw_connection_banner(ui, center, p);
+        self.draw_notice(ui, center, p, if banner { 64.0 } else { 16.0 });
     }
 
     /// Borde de una columna, que cambia su ancho al arrastrarlo. Doble clic le
@@ -432,7 +433,46 @@ impl RnrApp {
     }
 
     /// Aviso breve sobre el visor, con opción de deshacer.
-    fn draw_notice(&mut self, ui: &Ui, free: Rect, p: &Palette) {
+    /// Aviso fijo mientras Spotify está desconectado. Devuelve si se mostró.
+    fn draw_connection_banner(&mut self, ui: &Ui, free: Rect, p: &Palette) -> bool {
+        use crate::spotify::device::Device;
+        use crate::spotify::PlaybackStatus;
+        let (text, retry) = match &self.spotify.playback {
+            PlaybackStatus::Reconnecting => ("Se perdió la conexión con Spotify. Reconectando…", false),
+            PlaybackStatus::Failed(_)
+                if !self.spotify.is_offline() && Device::has_credentials(&crate::config::Config::dir()) =>
+            {
+                ("Spotify se desconectó.", true)
+            }
+            _ => return false,
+        };
+        let mut again = false;
+        egui::Area::new(Id::unique("connection-banner"))
+            .fixed_pos(free.center_top() + vec2(0.0, 16.0))
+            .pivot(egui::Align2::CENTER_TOP)
+            .show(ui.ctx(), |ui| {
+                Frame::new()
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.danger))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_max_width((free.width() - 64.0).clamp(160.0, 420.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(text);
+                            if retry {
+                                again = ui.add(egui::Button::new("Intentar de nuevo").fill(p.line)).clicked();
+                            }
+                        });
+                    });
+            });
+        if again {
+            self.spotify.connect(true);
+        }
+        true
+    }
+
+    fn draw_notice(&mut self, ui: &Ui, free: Rect, p: &Palette, top: f32) {
         let Some(notice) = &self.notice else {
             return;
         };
@@ -443,7 +483,7 @@ impl RnrApp {
         }
         let mut undo = false;
         egui::Area::new(Id::unique("notice"))
-            .fixed_pos(free.center_top() + vec2(0.0, 16.0))
+            .fixed_pos(free.center_top() + vec2(0.0, top))
             .pivot(egui::Align2::CENTER_TOP)
             .show(ui.ctx(), |ui| {
                 Frame::new()

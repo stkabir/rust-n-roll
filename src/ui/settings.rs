@@ -25,7 +25,7 @@ impl RnrApp {
             section(ui, "Spotify", p);
             let mut offline = self.spotify.is_offline();
             if ui.checkbox(&mut offline, "Modo sin conexión").changed() {
-                self.set_offline(offline);
+                self.set_offline_by_user(offline);
             }
             ui.colored_label(
                 p.muted,
@@ -53,6 +53,9 @@ impl RnrApp {
             if ui.button("Abrir ecualizador").clicked() {
                 self.page = Page::Equalizer;
             }
+
+            section(ui, "Sistema", p);
+            self.draw_system_settings(ui, p);
 
             section(ui, "Escenas", p);
             self.draw_scenes_settings(ui, p);
@@ -85,8 +88,46 @@ impl RnrApp {
         });
     }
 
-    /// Tope de la caché de audio de Spotify.
+    /// Bandeja, atajos globales e inicio con Windows.
+    fn draw_system_settings(&mut self, ui: &mut Ui, p: &Palette) {
+        let ctx = ui.ctx().clone();
+        let mut tray = self.tray.is_some();
+        if ui.checkbox(&mut tray, "Seguir en la bandeja al cerrar la ventana").changed() {
+            self.set_tray(&ctx, tray);
+        }
+        let mut hotkeys = self.hotkeys.is_some();
+        if ui.checkbox(&mut hotkeys, "Atajos globales: Ctrl+Alt+Espacio, → y ←").changed() {
+            self.set_hotkeys(&ctx, hotkeys);
+        }
+        let mut autostart = self.autostart;
+        if ui.checkbox(&mut autostart, "Abrir al iniciar sesión en Windows").changed() {
+            self.set_autostart(autostart);
+        }
+        ui.colored_label(
+            p.muted,
+            "Al abrir con Windows, la app empieza en la bandeja (requiere la bandeja activa).              Así Rust'n'Roll ya está disponible como dispositivo de Spotify.",
+        );
+    }
+
+    /// Calidad, normalización y caché de audio de Spotify.
     fn draw_spotify_cache(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.add_space(6.0);
+        ui.label("Calidad del audio de Spotify");
+        let mut options = self.spotify.options;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (kbps, label) in [(96, "Ahorro (96 kbps)"), (160, "Normal (160 kbps)"), (320, "Alta (320 kbps)")] {
+                if chip(ui, label, options.kbps == kbps, p) {
+                    options.kbps = kbps;
+                }
+            }
+        });
+        ui.checkbox(&mut options.normalize, "Igualar el volumen entre canciones");
+        ui.colored_label(p.muted, "Calidad y volumen se aplican la próxima vez que se conecte Spotify.");
+        if options != self.spotify.options {
+            self.spotify.options = options;
+            self.save_config();
+        }
         ui.add_space(6.0);
         ui.label("Guardar las canciones escuchadas para no volver a descargarlas");
         ui.horizontal_wrapped(|ui| {
@@ -94,8 +135,8 @@ impl RnrApp {
             for (mb, label) in
                 [(0, "Sin caché"), (1024, "1 GB"), (2048, "2 GB"), (5120, "5 GB"), (10240, "10 GB")]
             {
-                if chip(ui, label, self.spotify.cache_mb == mb, p) && self.spotify.cache_mb != mb {
-                    self.spotify.cache_mb = mb;
+                if chip(ui, label, self.spotify.options.cache_mb == mb, p) && self.spotify.options.cache_mb != mb {
+                    self.spotify.options.cache_mb = mb;
                     self.save_config();
                 }
             }
