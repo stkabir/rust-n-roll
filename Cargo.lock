@@ -5297,7 +5297,7 @@ dependencies = [
 
 [[package]]
 name = "rust-n-roll"
-version = "0.9.0"
+version = "0.9.3"
 dependencies = [
  "anyhow",
  "chrono",
