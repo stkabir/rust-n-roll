@@ -1,47 +1,214 @@
-//! Barra de reproducción: canción a la izquierda, controles y progreso al
-//! centro, y columnas, dispositivos y volumen a la derecha.
+//! Barra de reproducción, igual en sus dos estilos: canción a la izquierda, la
+//! reproducción con su progreso al centro y, a la derecha, los botones que elige
+//! el usuario y el menú ⋯.
 
 use eframe::egui::{
-    self, vec2, Align, Layout, Popup, PopupCloseBehavior, Rect, Sense, Ui, UiBuilder,
+    vec2, Align, Layout, Popup, PopupCloseBehavior, Rect, Sense, Ui, UiBuilder,
 };
 
 use super::songs::paint_cover;
 use super::theme::{body, display, Palette};
-use super::widgets::{bar, fmt_time, icon_button, menu, menu_item, menu_line, menu_note, play_button, text_in, Icon};
+use super::widgets::{
+    bar, fmt_time, icon_button, menu, menu_group_with, menu_heading, menu_item, menu_item_with, menu_line,
+    menu_note, menu_toggle, play_button, text_in, Icon, Lead,
+};
 use crate::app::{Page, RnrApp, Side};
 use crate::queue::Repeat;
 use crate::spotify::LibraryStatus;
 use std::time::Duration;
+use crate::text;
 
-/// Ancho de los botones de la derecha con la barra de volumen.
 /// Segundos entre consultas de los equipos mientras el menú está abierto.
 const OUTPUTS_REFRESH: f64 = 5.0;
-const EXTRAS: f32 = 394.0;
+/// Ancho de la barra de volumen junto a su botón.
+const VOLUME_WIDTH: f32 = 90.0;
+/// Ancho de un botón de icono.
+const BUTTON: f32 = 32.0;
+/// Espacio entre botones.
+const GAP: f32 = 4.0;
+/// Ancho del menú ⋯.
+const MORE_WIDTH: f32 = 260.0;
 
-/// El ecualizador y los temas caben en la barra. Si no, van en el menú de la cuenta.
-pub(super) fn tools_fit(ctx: &egui::Context) -> bool {
-    ctx.content_rect().width() >= 980.0
+/// Un botón de la barra. El usuario elige cuáles se ven y en qué orden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarTool {
+    Like,
+    Sidebar,
+    Lyrics,
+    Queue,
+    Devices,
+    Volume,
+    Fullscreen,
+    Equalizer,
+    Themes,
+    Settings,
+    /// Menú para elegir la escena del visor.
+    Scenes,
+    Karaoke,
+    /// Ampliar o reducir el visor.
+    Expand,
+}
+
+/// Dónde van los botones: la barra de reproducción o arriba del visor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Strip {
+    Bar,
+    Scene,
+}
+
+impl BarTool {
+    pub(crate) const ALL: [BarTool; 13] = [
+        BarTool::Like,
+        BarTool::Sidebar,
+        BarTool::Lyrics,
+        BarTool::Queue,
+        BarTool::Devices,
+        BarTool::Volume,
+        BarTool::Fullscreen,
+        BarTool::Equalizer,
+        BarTool::Themes,
+        BarTool::Settings,
+        BarTool::Scenes,
+        BarTool::Karaoke,
+        BarTool::Expand,
+    ];
+
+    /// Nombre estable con que se guarda en la configuración.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            BarTool::Like => "like",
+            BarTool::Sidebar => "sidebar",
+            BarTool::Lyrics => "lyrics",
+            BarTool::Queue => "queue",
+            BarTool::Devices => "devices",
+            BarTool::Volume => "volume",
+            BarTool::Fullscreen => "fullscreen",
+            BarTool::Equalizer => "equalizer",
+            BarTool::Themes => "themes",
+            BarTool::Settings => "settings",
+            BarTool::Scenes => "scenes",
+            BarTool::Karaoke => "karaoke",
+            BarTool::Expand => "expand",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            BarTool::Like => "Favorita de Spotify",
+            BarTool::Sidebar => text::LIBRARY,
+            BarTool::Lyrics => "Letra",
+            BarTool::Queue => "Cola",
+            BarTool::Devices => text::DEVICES,
+            BarTool::Volume => text::VOLUME,
+            BarTool::Fullscreen => "Pantalla completa",
+            BarTool::Equalizer => text::EQUALIZER,
+            BarTool::Themes => text::THEMES,
+            BarTool::Settings => text::SETTINGS,
+            BarTool::Scenes => "Escenas",
+            BarTool::Karaoke => "Karaoke",
+            BarTool::Expand => "Ampliar visor",
+        }
+    }
+
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            BarTool::Like => Icon::Heart,
+            BarTool::Sidebar => Icon::Sidebar,
+            BarTool::Lyrics => Icon::Lyrics,
+            BarTool::Queue => Icon::Queue,
+            BarTool::Devices => Icon::Devices,
+            BarTool::Volume => Icon::Volume,
+            BarTool::Fullscreen => Icon::Fullscreen,
+            BarTool::Equalizer => Icon::Equalizer,
+            BarTool::Themes => Icon::Palette,
+            BarTool::Settings => Icon::Settings,
+            BarTool::Scenes => Icon::Scenes,
+            BarTool::Karaoke => Icon::Lyrics,
+            BarTool::Expand => Icon::Expand,
+        }
+    }
+
+    fn from_key(key: &str) -> Option<BarTool> {
+        BarTool::ALL.into_iter().find(|tool| tool.key() == key)
+    }
+
+    /// Lo que ocupa en la barra, con su separación.
+    pub(crate) fn width(self) -> f32 {
+        match self {
+            BarTool::Volume => BUTTON + VOLUME_WIDTH + 2.0 * GAP,
+            _ => BUTTON + GAP,
+        }
+    }
+
+    fn page(self) -> Option<Page> {
+        match self {
+            BarTool::Equalizer => Some(Page::Equalizer),
+            BarTool::Themes => Some(Page::Themes),
+            BarTool::Settings => Some(Page::Settings),
+            _ => None,
+        }
+    }
 }
 
 impl RnrApp {
+    fn strip_keys(&self, strip: Strip) -> &Vec<String> {
+        match strip {
+            Strip::Bar => &self.prefs.bar_tools,
+            Strip::Scene => &self.prefs.scene_tools,
+        }
+    }
+
+    pub(crate) fn strip_keys_mut(&mut self, strip: Strip) -> &mut Vec<String> {
+        match strip {
+            Strip::Bar => &mut self.prefs.bar_tools,
+            Strip::Scene => &mut self.prefs.scene_tools,
+        }
+    }
+
+    /// Los botones elegidos para la barra o el visor, en su orden.
+    pub(crate) fn tools_of(&self, strip: Strip) -> Vec<BarTool> {
+        self.strip_keys(strip).iter().filter_map(|key| BarTool::from_key(key)).collect()
+    }
+
+    pub(crate) fn strip_has(&self, strip: Strip, tool: BarTool) -> bool {
+        self.strip_keys(strip).iter().any(|key| key == tool.key())
+    }
+
+    /// El botón está en la barra o en el visor.
+    pub(crate) fn tool_shown(&self, tool: BarTool) -> bool {
+        self.strip_has(Strip::Bar, tool) || self.strip_has(Strip::Scene, tool)
+    }
+
+    /// Pone o quita un botón; uno nuevo va al final.
+    pub(crate) fn toggle_tool(&mut self, strip: Strip, tool: BarTool) {
+        if self.strip_has(strip, tool) {
+            self.strip_keys_mut(strip).retain(|key| key != tool.key());
+        } else {
+            self.strip_keys_mut(strip).push(tool.key().to_owned());
+        }
+        self.save_config();
+    }
+
+    /// El botón tiene algo que hacer ahora.
+    pub(crate) fn tool_available(&self, tool: BarTool) -> bool {
+        match tool {
+            BarTool::Like => self.likable().is_some(),
+            _ => true,
+        }
+    }
+
+    /// Barra clásica: a todo lo ancho, con las mismas piezas que la de cristal.
     pub(super) fn draw_transport(&mut self, ui: &mut Ui, compact: bool, p: &Palette) {
         let full = ui.available_rect_before_wrap();
-        // El centro cede espacio para que quepan los botones de la derecha.
-        let room = full.width() - 2.0 * EXTRAS;
-        let center_width =
-            if compact { 212.0 } else { (full.width() * 0.4).min(room).clamp(300.0, 640.0) };
+        let center_width = if compact { 240.0 } else { (full.width() * 0.38).clamp(300.0, 560.0) };
         let center = Rect::from_center_size(full.center(), vec2(center_width, full.height()));
         let left = full.with_max_x(center.left() - 12.0);
         let right = full.with_min_x(center.right() + 12.0);
 
         self.draw_track(ui, left, p);
-        let (controls, progress) = center.split_top_bottom_at_y(center.bottom() - 22.0);
-        let controls = Rect::from_center_size(controls.center(), vec2(212.0, controls.height()));
-        let row = UiBuilder::new().max_rect(controls).layout(Layout::left_to_right(Align::Center));
-        ui.scope_builder(row, |ui| self.draw_controls(ui, p));
-        self.draw_progress(ui, progress, p);
+        ui.scope_builder(UiBuilder::new().max_rect(center), |ui| self.draw_player(ui, p));
         let row = UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center));
-        ui.scope_builder(row, |ui| self.draw_extras(ui, compact, p));
+        ui.scope_builder(row, |ui| self.draw_bar_tools(ui, p, p));
     }
 
     pub(super) fn draw_progress(&mut self, ui: &Ui, rect: Rect, p: &Palette) {
@@ -63,26 +230,16 @@ impl RnrApp {
         text_in(ui, end, &fmt_time(duration), body(12.0), p.muted, Align::Max);
     }
 
+    /// Carátula, título y artista de la barra clásica.
     fn draw_track(&mut self, ui: &mut Ui, mut rect: Rect, p: &Palette) {
         let Some(song) = self.queue.current().cloned() else {
             return;
         };
         if rect.width() > 150.0 {
-            let cover =
-                Rect::from_center_size(rect.left_center() + vec2(28.0, 0.0), vec2(56.0, 56.0));
+            let cover = Rect::from_center_size(rect.left_center() + vec2(28.0, 0.0), vec2(56.0, 56.0));
             paint_cover(ui, cover, song.art.as_deref(), &mut self.art, p);
             rect.min.x += 68.0;
         }
-        let heart = song.is_spotify() && self.spotify.library == LibraryStatus::Ready;
-        if heart {
-            rect.max.x -= 36.0;
-        }
-        let title_width = ui
-            .painter()
-            .layout_no_wrap(song.title.clone(), display(14.5), p.ink)
-            .size()
-            .x
-            .min(rect.width());
         let artist = song.artist_label();
         if artist.is_empty() {
             text_in(ui, rect, &song.title, display(14.5), p.mark, Align::Min);
@@ -93,32 +250,254 @@ impl RnrApp {
             text_in(ui, above, &song.title, display(14.5), p.mark, Align::Min);
             text_in(ui, below, artist, body(12.5), p.muted, Align::Min);
         }
-        if heart {
-            let artist_width = ui
-                .painter()
-                .layout_no_wrap(artist.to_owned(), body(12.5), p.ink)
-                .size()
-                .x
-                .min(rect.width());
-            let x = rect.left() + title_width.max(artist_width) + 22.0;
-            let place = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(32.0, 32.0));
-            let liked = self.spotify.is_liked(&song.id);
-            let (icon, label) = if liked {
-                (Icon::HeartFull, "Quitar de tus favoritas")
-            } else {
-                (Icon::Heart, "Guardar en tus favoritas")
-            };
-            let mut child = ui.new_child(UiBuilder::new().max_rect(place));
-            if icon_button(&mut child, icon, label, liked, p).clicked() {
-                self.spotify.toggle_like(song);
-                self.library_dirty = true;
+    }
+
+    /// La canción que suena se puede guardar en las favoritas de Spotify.
+    fn likable(&self) -> Option<crate::song::Song> {
+        self.queue
+            .current()
+            .filter(|song| song.is_spotify() && self.spotify.library == LibraryStatus::Ready)
+            .cloned()
+    }
+
+    /// El ♥ en el lugar que sigue de `ui`.
+    fn heart(&mut self, ui: &mut Ui, song: crate::song::Song, p: &Palette) {
+        let liked = self.spotify.is_liked(&song.id);
+        let (icon, label) = if liked {
+            (Icon::HeartFull, "Quitar de tus favoritas")
+        } else {
+            (Icon::Heart, "Guardar en tus favoritas")
+        };
+        if icon_button(ui, icon, label, liked, p).clicked() {
+            self.toggle_like(song);
+        }
+    }
+
+    fn toggle_like(&mut self, song: crate::song::Song) {
+        self.spotify.toggle_like(song);
+        self.library_dirty = true;
+    }
+
+    /// Reproducción: el progreso arriba y, debajo, los controles.
+    pub(super) fn draw_player(&mut self, ui: &mut Ui, p: &Palette) {
+        let full = ui.available_rect_before_wrap();
+        let (progress, row) = full.split_top_bottom_at_y(full.top() + 22.0);
+        let controls = Rect::from_center_size(row.center(), vec2(212.0, row.height()));
+        let builder = UiBuilder::new().max_rect(controls).layout(Layout::left_to_right(Align::Center));
+        ui.scope_builder(builder, |ui| self.draw_controls(ui, p));
+        self.draw_progress(ui, progress, p);
+    }
+
+    /// Esquina derecha, de derecha a izquierda: ⋯ y luego los botones elegidos.
+    /// Los que no caben pasan al menú ⋯. `menus` pinta los menús que abren, que
+    /// van sobre su propio fondo.
+    pub(super) fn draw_bar_tools(&mut self, ui: &mut Ui, p: &Palette, menus: &Palette) {
+        ui.spacing_mut().item_spacing.x = GAP;
+        let more = icon_button(ui, Icon::More, "Más opciones", false, p);
+        if more.clicked() {
+            self.spotify.load_outputs();
+        }
+        let mut extra = Vec::new();
+        for tool in self.tools_of(Strip::Bar).into_iter().rev() {
+            if !self.tool_available(tool) {
+                continue;
             }
+            // El que no cabe pasa al menú; los que siguen pueden caber aún.
+            if ui.available_width() >= tool.width() {
+                self.draw_tool(ui, tool, p, menus);
+            } else {
+                extra.push(tool);
+            }
+        }
+        extra.reverse();
+        // Sin estos no hay cómo cambiar el volumen, el equipo ni la escena.
+        for tool in [BarTool::Devices, BarTool::Volume, BarTool::Scenes] {
+            if !self.tool_shown(tool) {
+                extra.push(tool);
+            }
+        }
+        let popup = Popup::menu(&more).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        menu(popup, MORE_WIDTH, menus, |ui| self.draw_more_menu(ui, &extra, menus));
+    }
+
+    pub(super) fn draw_tool(&mut self, ui: &mut Ui, tool: BarTool, p: &Palette, menus: &Palette) {
+        match tool {
+            BarTool::Scenes => self.draw_scenes_button(ui, p, menus),
+            BarTool::Karaoke => {
+                if icon_button(ui, Icon::Lyrics, "Karaoke (K)", self.karaoke, p).clicked() {
+                    self.set_karaoke(ui.ctx(), true);
+                }
+            }
+            BarTool::Expand => {
+                // Ampliado, reducirlo devuelve las columnas pero deja la página oculta:
+                // solo vuelve la barra. La página vuelve al elegir algo del menú.
+                let (icon, label) =
+                    if self.scene_big { (Icon::Shrink, "Reducir visor") } else { (Icon::Expand, "Ampliar visor") };
+                if icon_button(ui, icon, label, false, p).clicked() {
+                    self.toggle_scene_big();
+                }
+            }
+            BarTool::Like => {
+                if let Some(song) = self.likable() {
+                    self.heart(ui, song, p);
+                }
+            }
+            BarTool::Sidebar => {
+                let label = if self.sidebar_open { "Ocultar biblioteca" } else { "Mostrar biblioteca" };
+                if icon_button(ui, Icon::Sidebar, label, self.sidebar_open, p).clicked() {
+                    self.toggle_sidebar();
+                }
+            }
+            BarTool::Lyrics | BarTool::Queue => {
+                let side = if tool == BarTool::Queue { Side::Queue } else { Side::Lyrics };
+                let active = self.side_open && self.side == side;
+                if icon_button(ui, tool.icon(), tool.label(), active, p).clicked() {
+                    self.toggle_side(side);
+                }
+            }
+            BarTool::Devices => self.draw_outputs_button(ui, p, menus),
+            BarTool::Volume => {
+                self.draw_volume(ui, VOLUME_WIDTH, p);
+                let (icon, label) =
+                    if self.muted { (Icon::Muted, "Activar sonido (M)") } else { (Icon::Volume, "Silenciar (M)") };
+                if icon_button(ui, icon, label, self.muted, p).clicked() {
+                    self.muted = !self.muted;
+                }
+            }
+            BarTool::Fullscreen => {
+                if icon_button(ui, Icon::Fullscreen, "Pantalla completa (F11)", self.fullscreen, p).clicked() {
+                    self.set_fullscreen(ui.ctx(), !self.fullscreen);
+                }
+            }
+            BarTool::Equalizer | BarTool::Themes | BarTool::Settings => {
+                let page = tool.page().expect("página");
+                if icon_button(ui, tool.icon(), tool.label(), self.page_shown(page), p).clicked() {
+                    self.toggle_page(page);
+                }
+            }
+        }
+    }
+
+    /// El mismo botón dentro del menú ⋯, cuando no cabe en la barra.
+    fn draw_tool_item(&mut self, ui: &mut Ui, tool: BarTool, p: &Palette) {
+        let lead = Lead::Icon(tool.icon());
+        match tool {
+            BarTool::Scenes => {
+                let name = self.scene_name();
+                menu_group_with(ui, lead, "Escena", &name, false, p, |ui| self.draw_scenes_menu(ui, p));
+            }
+            BarTool::Karaoke => {
+                if menu_item_with(ui, lead, "Karaoke (K)", self.karaoke, p) {
+                    self.set_karaoke(ui.ctx(), true);
+                    ui.close();
+                }
+            }
+            BarTool::Expand => {
+                if menu_toggle(ui, Lead::Icon(Icon::Expand), "Visor ampliado", self.scene_big, p) {
+                    self.toggle_scene_big();
+                }
+            }
+            BarTool::Like => {
+                if let Some(song) = self.likable() {
+                    let liked = self.spotify.is_liked(&song.id);
+                    if menu_toggle(ui, Lead::Icon(Icon::HeartFull), "En tus favoritas", liked, p) {
+                        self.toggle_like(song);
+                    }
+                }
+            }
+            BarTool::Sidebar => {
+                if menu_toggle(ui, lead, tool.label(), self.sidebar_open, p) {
+                    self.toggle_sidebar();
+                }
+            }
+            BarTool::Lyrics | BarTool::Queue => {
+                let side = if tool == BarTool::Queue { Side::Queue } else { Side::Lyrics };
+                if menu_toggle(ui, lead, tool.label(), self.side_open && self.side == side, p) {
+                    self.toggle_side(side);
+                }
+            }
+            BarTool::Devices => {
+                let (elsewhere, value) = match self.playing_elsewhere() {
+                    Some(name) => (true, name),
+                    None => (false, String::new()),
+                };
+                menu_group_with(ui, lead, text::DEVICES, &value, elsewhere, p, |ui| self.draw_devices(ui, p));
+            }
+            BarTool::Volume => {
+                menu_heading(ui, text::VOLUME, p);
+                let width = ui.available_width();
+                self.draw_volume(ui, width, p);
+                ui.add_space(6.0);
+            }
+            BarTool::Fullscreen => {
+                if menu_toggle(ui, lead, "Pantalla completa (F11)", self.fullscreen, p) {
+                    self.set_fullscreen(ui.ctx(), !self.fullscreen);
+                    ui.close();
+                }
+            }
+            BarTool::Equalizer | BarTool::Themes | BarTool::Settings => {
+                let page = tool.page().expect("página");
+                if menu_item_with(ui, lead, tool.label(), self.page_shown(page), p) {
+                    self.toggle_page(page);
+                    ui.close();
+                }
+            }
+        }
+    }
+
+    /// Menú ⋯: ajustes rápidos, los botones que no están en la barra y Ajustes.
+    fn draw_more_menu(&mut self, ui: &mut Ui, extra: &[BarTool], p: &Palette) {
+        self.draw_quick_settings(ui, p);
+        if !extra.is_empty() {
+            menu_line(ui, p);
+            for &tool in extra {
+                self.draw_tool_item(ui, tool, p);
+            }
+        }
+        if !self.tool_shown(BarTool::Settings) {
+            menu_line(ui, p);
+            self.draw_tool_item(ui, BarTool::Settings, p);
+        }
+    }
+
+    fn toggle_scene_big(&mut self) {
+        if self.scene_big {
+            self.shrink_scene();
+            self.page_hidden = true;
+        } else {
+            self.enlarge_scene();
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.sidebar_open = !self.sidebar_open;
+        self.save_config();
+    }
+
+    fn toggle_side(&mut self, side: Side) {
+        let active = self.side_open && self.side == side;
+        self.side = side;
+        self.side_open = !active;
+    }
+
+    /// La página está a la vista.
+    fn page_shown(&self, page: Page) -> bool {
+        self.page == page && !self.scene_big && !self.page_hidden
+    }
+
+    /// Abre la página, o la esconde si ya se ve.
+    pub(super) fn toggle_page(&mut self, page: Page) {
+        if self.page_shown(page) {
+            self.page_hidden = true;
+        } else {
+            self.page = page;
+            self.show_page();
         }
     }
 
     pub(super) fn draw_controls(&mut self, ui: &mut Ui, p: &Palette) {
         ui.spacing_mut().item_spacing.x = 10.0;
-        if icon_button(ui, Icon::Shuffle, "Aleatorio", self.queue.shuffle(), p).clicked() {
+        if icon_button(ui, Icon::Shuffle, text::SHUFFLE, self.queue.shuffle(), p).clicked() {
             self.toggle_shuffle();
         }
         if icon_button(ui, Icon::Previous, "Anterior (B)", false, p).clicked() {
@@ -142,90 +521,46 @@ impl RnrApp {
         }
     }
 
-    fn draw_extras(&mut self, ui: &mut Ui, compact: bool, p: &Palette) {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if !compact {
-            if icon_button(ui, Icon::Fullscreen, "Pantalla completa (F11)", false, p).clicked() {
-                self.set_fullscreen(ui.ctx(), !self.fullscreen);
-            }
-            // Lo que ocupan el volumen y los demás botones.
-            if ui.available_width() > 342.0 {
-                self.draw_volume(ui, 90.0, p);
-            }
-            let (icon, label) = if self.muted {
-                (Icon::Muted, "Activar sonido (M)")
-            } else {
-                (Icon::Volume, "Silenciar (M)")
-            };
-            if icon_button(ui, icon, label, false, p).clicked() {
-                self.muted = !self.muted;
-            }
-        }
-        self.draw_outputs_button(ui, p);
-        let mut tabs = vec![(Icon::Queue, "Cola", Side::Queue)];
-        if !compact {
-            tabs.push((Icon::Lyrics, "Letra", Side::Lyrics));
-        }
-        for (icon, label, side) in tabs {
-            let active = self.side_open && self.side == side;
-            if icon_button(ui, icon, label, active, p).clicked() {
-                self.side = side;
-                self.side_open = !active;
-            }
-        }
-        if tools_fit(ui.ctx()) {
-            for (icon, label, page) in
-                [(Icon::Equalizer, "Ecualizador", Page::Equalizer), (Icon::Palette, "Temas", Page::Themes)]
-            {
-                let active = self.page == page && !self.scene_big && !self.page_hidden;
-                if icon_button(ui, icon, label, active, p).clicked() {
-                    if active {
-                        self.page_hidden = true;
-                    } else {
-                        self.page = page;
-                        self.show_content();
-                    }
-                }
-            }
-        }
-        let label = if self.sidebar_open { "Ocultar biblioteca" } else { "Mostrar biblioteca" };
-        if icon_button(ui, Icon::Sidebar, label, self.sidebar_open, p).clicked() {
-            self.sidebar_open = !self.sidebar_open;
-            self.save_config();
-        }
-    }
-
     fn draw_volume(&mut self, ui: &mut Ui, width: f32, p: &Palette) {
         let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
         let line = rect.shrink2(vec2(10.0, 0.0));
-        let volume = bar(ui, line, "volume", &mut self.volume, 1.0, "Volumen", p);
+        let volume = bar(ui, line, "volume", &mut self.volume, 1.0, text::VOLUME, p);
         if volume.dragged() || volume.clicked() {
             self.muted = false;
         }
     }
 
-    fn draw_outputs_button(&mut self, ui: &mut Ui, p: &Palette) {
-        let elsewhere = match &self.spotify.remote {
-            Some(remote) => Some(format!("Sonando en {}", remote.device_name)),
+    /// Nombre del equipo donde suena la música, si no es este.
+    fn playing_elsewhere(&self) -> Option<String> {
+        match &self.spotify.remote {
+            Some(remote) => Some(remote.device_name.clone()),
             None => self
                 .spotify
                 .outputs
                 .iter()
                 .flatten()
                 .find(|o| o.active && !o.is_this_app() && !self.is_playing())
-                .map(|o| format!("Sonando en {}", o.name)),
-        };
-        let label = elsewhere.as_deref().unwrap_or("Dispositivos");
+                .map(|o| o.name.clone()),
+        }
+    }
+
+    fn draw_outputs_button(&mut self, ui: &mut Ui, p: &Palette, menus: &Palette) {
+        let elsewhere = self.playing_elsewhere().map(|name| format!("Sonando en {name}"));
+        let label = elsewhere.as_deref().unwrap_or(text::DEVICES);
         let button = icon_button(ui, Icon::Devices, label, elsewhere.is_some(), p);
         if button.clicked() {
             self.spotify.load_outputs();
         }
-        let popup =
-            Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-        menu(popup, 240.0, p, |ui| self.draw_outputs(ui, p));
+        let popup = Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        menu(popup, 240.0, menus, |ui| self.draw_devices(ui, menus));
     }
 
-    fn draw_outputs(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Las salidas de este equipo y los equipos donde puede sonar Spotify;
+    /// elegir uno manda la música ahí.
+    fn draw_devices(&mut self, ui: &mut Ui, p: &Palette) {
+        self.draw_audio_outputs(ui, p);
+        menu_line(ui, p);
+        menu_heading(ui, "Spotify Connect", p);
         match self.spotify.outputs.clone() {
             _ if self.spotify.library != LibraryStatus::Ready => {
                 menu_note(ui, "Inicia sesión en Spotify para ver tus dispositivos.", p);
@@ -254,11 +589,28 @@ impl RnrApp {
             }
         }
         if self.queue.current().is_some_and(|s| !s.is_spotify()) {
+            menu_line(ui, p);
             menu_note(ui, "Tus archivos solo suenan en este equipo.", p);
         }
-        menu_line(ui, p);
-        menu_note(ui, "Volumen", p);
-        self.draw_volume(ui, 236.0, p);
-        ui.add_space(6.0);
+    }
+
+    /// Salidas de audio de este equipo: bocinas, audífonos, etc.
+    fn draw_audio_outputs(&mut self, ui: &mut Ui, p: &Palette) {
+        menu_heading(ui, "Salida de audio", p);
+        let chosen = self.prefs.output_device.clone();
+        let mut pick = None;
+        if menu_item(ui, "Predeterminada de Windows", chosen.is_none(), p) && chosen.is_some() {
+            pick = Some(None);
+        }
+        for name in self.audio_outputs().to_vec() {
+            let active = chosen.as_deref() == Some(name.as_str());
+            if menu_item(ui, &name, active, p) && !active {
+                pick = Some(Some(name));
+            }
+        }
+        if let Some(name) = pick {
+            self.set_audio_output(name);
+            ui.close();
+        }
     }
 }

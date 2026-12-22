@@ -135,6 +135,8 @@ fn draw_lines(ui: &mut Ui, song: &str, lines: &[Line], secs: f32, size: f32) -> 
     let margin = if synced { ui.available_height() / 2.0 - 20.0 } else { 0.0 };
     egui::ScrollArea::vertical().id_salt(("lyrics", song)).auto_shrink(false).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Lo que se ve de la lista: el centro es el frente de la rueda.
+        let view = ui.clip_rect();
         ui.add_space(margin);
         for (i, line) in lines.iter().enumerate() {
             let text = if line.text.is_empty() && synced { "♪" } else { &line.text };
@@ -163,8 +165,26 @@ fn draw_lines(ui: &mut Ui, song: &str, lines: &[Line], secs: f32, size: f32) -> 
             let id = Id::unique(("lyrics-line", song, i));
             let strength = ui.ctx().animate_value_with_time(id, strength, 0.3);
             if ui.is_rect_visible(rect) {
-                let at = rect.center_top() + vec2(0.0, gap / 2.0);
-                let color = Color32::WHITE.gamma_multiply(strength);
+                // Como un selector giratorio: lejos del centro, los renglones se
+                // apagan, se achican y se juntan, como si se fueran hacia atrás.
+                let half = (view.height() / 2.0).max(1.0);
+                let d = ((rect.center().y - view.center().y) / half).clamp(-1.2, 1.2);
+                let turn = d * 1.25;
+                let depth = turn.cos().max(0.0);
+                let y = view.center().y + half * turn.sin() / 1.25_f32.sin();
+                let fade = 0.12 + 0.88 * depth.powf(1.6);
+                // Tamaños redondeados, para no volver a medir el texto en cada cuadro.
+                let shrink = ((0.72 + 0.28 * depth) * 20.0).round() / 20.0;
+                let galley = if shrink < 1.0 {
+                    let font = display(size * scale * shrink);
+                    let mut job = LayoutJob::simple(text.to_owned(), font, Color32::WHITE, width);
+                    job.halign = Align::Center;
+                    ui.painter().layout_job(job)
+                } else {
+                    galley
+                };
+                let at = egui::pos2(rect.center().x, y - galley.size().y / 2.0);
+                let color = Color32::WHITE.gamma_multiply(strength * fade);
                 ui.painter().galley_with_override_text_color(at, galley, color);
             }
             if let Some(at) = line.at {

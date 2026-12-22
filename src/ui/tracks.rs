@@ -14,7 +14,8 @@ use super::widgets::{
     text_in, Icon, CAPTION, CARD_GAP,
 };
 use crate::app::{song_count, Page, PlaylistSource, RnrApp};
-use crate::song::{Song, SortKey, UNKNOWN};
+use crate::song::{Group, Song, SortKey, UNKNOWN};
+use crate::text;
 
 const COVER: f32 = 104.0;
 const CONTROLS: f32 = 44.0;
@@ -98,7 +99,7 @@ impl RnrApp {
             (hours, minutes) => format!("{hours} h {minutes} min"),
         };
         self.tracks.detail = format!("{}, {length}", song_count(songs.len()));
-        self.tracks.songs = self.sort.arrange(songs, &self.tracks.filter);
+        self.tracks.songs = self.prefs.sort.arrange(songs, &self.tracks.filter);
         self.tracks.page = Some(self.page);
     }
 
@@ -138,8 +139,8 @@ impl RnrApp {
                 return;
             }
             _ => Header {
-                kind: "Biblioteca",
-                title: "Todas tus canciones".into(),
+                kind: text::LIBRARY,
+                title: text::ALL_SONGS.into(),
                 detail: detail(&self.spotify.profile.name, &self.tracks.detail),
                 art: None,
                 from: Page::Home,
@@ -164,8 +165,8 @@ impl RnrApp {
         };
         let movable = place == Place::List
             && whole
-            && self.sort.key == SortKey::Original
-            && !self.sort.reversed
+            && self.prefs.sort.key == SortKey::Original
+            && !self.prefs.sort.reversed
             && self.tracks.filter.trim().is_empty();
 
         let mut action = None;
@@ -173,7 +174,7 @@ impl RnrApp {
         let count = self.tracks.songs.len();
         let current = self.current_id();
         ui.spacing_mut().item_spacing.y = 2.0;
-        let grid = self.grid_songs;
+        let grid = self.prefs.grid_songs;
         let (columns, cell) =
             if grid { grid_cells(ui.available_width() - 12.0, CARD) } else { (1, 0.0) };
         let step = if grid { cell + CAPTION + CARD_GAP } else { HEIGHT + 2.0 };
@@ -388,7 +389,7 @@ impl RnrApp {
             .max_rect(controls)
             .layout(Layout::left_to_right(Align::Center));
         ui.scope_builder(row, |ui| action = self.draw_list_controls(ui, header, p));
-        if !self.grid_songs {
+        if !self.prefs.grid_songs {
             self.draw_headings(ui, rect.with_min_y(rect.bottom() - HEADINGS), p);
         }
         action
@@ -421,10 +422,34 @@ impl RnrApp {
                 self.pick_playlist(self.tracks.songs.clone());
                 ui.close();
             }
+            let local = self
+                .opened
+                .as_ref()
+                .filter(|o| self.page == Page::Opened && matches!(o.kind, "Álbum" | "Carpeta"))
+                .and_then(|o| o.songs.as_ref())
+                .is_some_and(|songs| songs.iter().any(|s| !s.is_spotify()));
+            if local && menu_item(ui, "Editar información…", false, p) {
+                let songs = self.opened.as_ref().and_then(|o| o.songs.clone()).unwrap_or_default();
+                self.edit_tags(songs);
+                ui.close();
+            }
+            let album = self.opened.as_ref().filter(|o| local && o.kind == "Álbum");
+            if let Some(opened) = album
+                && self.cover_progress().is_none()
+                && menu_item(ui, "Buscar portada", false, p)
+            {
+                let group = Group {
+                    title: opened.title.clone(),
+                    detail: opened.author.clone(),
+                    songs: opened.songs.clone().unwrap_or_default(),
+                };
+                self.find_missing_covers(vec![group]);
+                ui.close();
+            }
             if let Some(source) = self.opened.as_ref().and_then(|o| o.source.clone())
                 && self.page == Page::Opened
             {
-                let label = if self.is_pinned(&source) { "Dejar de fijar" } else { "Fijar" };
+                let label = if self.is_pinned(&source) { text::UNPIN } else { text::PIN };
                 if menu_item(ui, label, false, p) {
                     self.toggle_pin(&source);
                     ui.close();
@@ -449,7 +474,7 @@ impl RnrApp {
             }
             let sort = ui.button("Ordenar");
             menu(Popup::menu(&sort).gap(4.0), 180.0, p, |ui| self.draw_sort_menu(ui, p));
-            if grid_toggle(ui, &mut self.grid_songs, p) {
+            if grid_toggle(ui, &mut self.prefs.grid_songs, p) {
                 self.save_config();
             }
         });
@@ -464,14 +489,14 @@ impl RnrApp {
             (SortKey::Album, "Álbum"),
             (SortKey::Duration, "Duración"),
         ] {
-            if menu_item(ui, label, self.sort.key == key, p) {
-                self.sort.key = key;
+            if menu_item(ui, label, self.prefs.sort.key == key, p) {
+                self.prefs.sort.key = key;
                 self.sort_changed();
             }
         }
         menu_line(ui, p);
-        if menu_item(ui, "Invertir orden", self.sort.reversed, p) {
-            self.sort.reversed = !self.sort.reversed;
+        if menu_item(ui, "Invertir orden", self.prefs.sort.reversed, p) {
+            self.prefs.sort.reversed = !self.prefs.sort.reversed;
             self.sort_changed();
         }
     }
@@ -494,7 +519,7 @@ impl RnrApp {
         }
         for (rect, key, label, align) in headings {
             let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
-            let active = self.sort.key == key;
+            let active = self.prefs.sort.key == key;
             let color = match (active, response.hovered() || response.has_focus()) {
                 (true, _) => p.mark,
                 (false, true) => p.ink,
@@ -508,15 +533,15 @@ impl RnrApp {
                     Align::Center => rect.center().x + width / 2.0 + 8.0,
                     Align::Max => rect.right() - width - 10.0,
                 };
-                let tip = if self.sort.reversed { 3.0 } else { -3.0 };
+                let tip = if self.prefs.sort.reversed { 3.0 } else { -3.0 };
                 let c = pos2(x, rect.center().y);
                 let points = vec![c + vec2(-4.0, -tip), c + vec2(4.0, -tip), c + vec2(0.0, tip)];
                 ui.painter().add(Shape::convex_polygon(points, color, Stroke::NONE));
             }
             describe(&response, &format!("Ordenar por {label}"));
             if response.clicked() {
-                self.sort.reversed = active && !self.sort.reversed;
-                self.sort.key = key;
+                self.prefs.sort.reversed = active && !self.prefs.sort.reversed;
+                self.prefs.sort.key = key;
                 self.sort_changed();
             }
         }

@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rodio::decoder::Decoder;
@@ -47,7 +47,7 @@ impl TapRing {
 
     /// Mezcla a mono los cuadros entrelazados y los empuja al anillo.
     fn push(&self, samples: &[f32], channels: usize) {
-        let mut buf = self.buf.lock().unwrap();
+        let mut buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         buf.extend(samples.chunks_exact(channels).map(|f| f.iter().sum::<f32>() / channels as f32));
         let extra = buf.len().saturating_sub(self.cap);
         buf.drain(..extra);
@@ -55,13 +55,13 @@ impl TapRing {
 
     /// Saca hasta `max` muestras mono (las más viejas primero).
     pub fn drain_upto(&self, max: usize) -> Vec<f32> {
-        let mut buf = self.buf.lock().unwrap();
+        let mut buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         let n = buf.len().min(max);
         buf.drain(..n).collect()
     }
 
     pub fn clear(&self) {
-        self.buf.lock().unwrap().clear();
+        self.buf.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -83,9 +83,38 @@ struct Link {
     played: AtomicU64,
 }
 
+/// Nombres de las salidas de audio conectadas.
+pub fn output_devices() -> Vec<String> {
+    use rodio::cpal::traits::HostTrait;
+    let mut names: Vec<String> = rodio::cpal::default_host()
+        .output_devices()
+        .map(|devices| devices.filter_map(|d| device_name(&d)).collect())
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn find_output(name: &str) -> Option<rodio::cpal::Device> {
+    use rodio::cpal::traits::HostTrait;
+    rodio::cpal::default_host()
+        .output_devices()
+        .ok()?
+        .find(|d| device_name(d).as_deref() == Some(name))
+}
+
+fn device_name(device: &rodio::cpal::Device) -> Option<String> {
+    use rodio::cpal::traits::DeviceTrait;
+    device.description().ok().map(|d| d.name().to_owned())
+}
+
 /// Salida de audio + cola de pistas + tap hacia el analizador.
 pub struct Engine {
     _sink: MixerDeviceSink,
+    /// La salida dejó de funcionar (p. ej. se desconectaron los audífonos).
+    failed: Arc<AtomicBool>,
+    /// Nombre del dispositivo abierto.
+    device: String,
     player: Player,
     tap: Arc<TapRing>,
     eq: Arc<EqShared>,
@@ -97,8 +126,37 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new() -> anyhow::Result<Self> {
-        let sink = DeviceSinkBuilder::open_default_sink()?;
+    /// Abre `device` por su nombre, o el predeterminado si es `None` o ya no
+    /// está conectado.
+    pub fn new(device: Option<&str>) -> anyhow::Result<Self> {
+        let failed = Arc::new(AtomicBool::new(false));
+        let on_error = {
+            let failed = failed.clone();
+            move |err: rodio::cpal::Error| {
+                log::error!("Falló la salida de audio: {err}");
+                failed.store(true, Ordering::Relaxed);
+            }
+        };
+        let chosen = device.and_then(|name| {
+            let found = find_output(name);
+            if found.is_none() {
+                log::warn!("No está la salida \"{name}\"; se usa la predeterminada");
+            }
+            found
+        });
+        let chosen = chosen.or_else(|| {
+            use rodio::cpal::traits::HostTrait;
+            rodio::cpal::default_host().default_output_device()
+        });
+        let opened = chosen.clone().map(|output| {
+            DeviceSinkBuilder::from_device(output)
+                .and_then(|builder| builder.with_error_callback(on_error).open_sink_or_fallback())
+        });
+        let (sink, device) = match opened {
+            Some(Ok(sink)) => (sink, chosen.as_ref().and_then(device_name).unwrap_or_default()),
+            // Prueba otros dispositivos y formatos, aunque sin aviso de fallas.
+            _ => (DeviceSinkBuilder::open_default_sink()?, String::new()),
+        };
         let format = Format {
             rate: sink.config().sample_rate().get(),
             channels: sink.config().channel_count().get() as usize,
@@ -107,6 +165,8 @@ impl Engine {
         log::info!("Dispositivo: {} Hz · {} canales · f32", format.rate, format.channels);
         Ok(Self {
             _sink: sink,
+            failed,
+            device,
             player,
             tap: Arc::new(TapRing::new(TAP_CAP)),
             eq: Arc::new(EqShared::new()),
@@ -114,6 +174,16 @@ impl Engine {
             link: RefCell::default(),
             format,
         })
+    }
+
+    /// ¿Dejó de funcionar la salida? Hay que abrir otro `Engine`.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Nombre del dispositivo que suena; vacío si no se supo.
+    pub fn device(&self) -> &str {
+        &self.device
     }
 
     /// Tasa a la que el sink consume muestras (la del dispositivo).
@@ -173,12 +243,12 @@ impl Engine {
 
     /// Deja listo el archivo que sigue al actual.
     pub fn set_next(&self, track: Track) {
-        *self.link.borrow().next.lock().unwrap() = Some(track);
+        *self.link.borrow().next.lock().unwrap_or_else(PoisonError::into_inner) = Some(track);
     }
 
     /// Descarta el archivo que seguía. `false` si ya empezó a sonar.
     pub fn clear_next(&self) -> bool {
-        let next = self.link.borrow().next.lock().unwrap().take();
+        let next = self.link.borrow().next.lock().unwrap_or_else(PoisonError::into_inner).take();
         next.is_some()
     }
 

@@ -7,6 +7,7 @@ use super::theme::{body, display, Palette};
 use super::widgets::{chip, empty, icon_button, Icon};
 use crate::app::{Page, RnrApp};
 use crate::spotify::LibraryStatus;
+use crate::text;
 
 impl RnrApp {
     pub(super) fn draw_page(&mut self, ui: &mut Ui, p: &Palette) {
@@ -108,7 +109,7 @@ impl RnrApp {
             LibraryStatus::LoggedOut | LibraryStatus::Failed(_) => {
                 ("Spotify necesita que inicies sesión.", "Iniciar sesión")
             }
-            LibraryStatus::LoginPending => ("Autoriza a Spotify en el navegador.", "Cancelar"),
+            LibraryStatus::LoginPending => ("Autoriza a Spotify en el navegador.", text::CANCEL),
             _ => return,
         };
         ui.horizontal_wrapped(|ui| {

@@ -4,28 +4,31 @@ use eframe::egui::{self, pos2, vec2, Align, Id, Rect, Sense, Slider, Stroke, Str
 
 use super::theme::{body, display, slider_colors, Palette};
 use super::widgets::{chip, describe, paint_icon, text_in, Icon};
-use crate::app::RnrApp;
+use crate::app::{system_dark, RnrApp};
 use crate::themes::{color_hex, parse_color, Colors, Mode, Theme, BUILT_IN};
+use crate::text;
 
 const CARD: egui::Vec2 = egui::vec2(128.0, 70.0);
 
 impl RnrApp {
     pub(super) fn draw_themes(&mut self, ui: &mut Ui, p: &Palette) {
-        self.page_title(ui, "Temas", p);
+        self.page_title(ui, text::THEMES, p);
         egui::ScrollArea::vertical().id_salt("themes").auto_shrink(false).show(ui, |ui| {
             // Espacio para el borde del tema elegido.
             ui.add_space(4.0);
-            let mut chosen = None;
+            let mut chosen: Option<(String, Colors)> = None;
             let mut delete = None;
+            // Se resalta el que se ve, aunque venga del modo claro u oscuro.
+            let visible = self.mode_colors(ui.ctx());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
                 for (name, colors) in BUILT_IN {
-                    if card(ui, name, colors, self.colors == colors, p).clicked() {
-                        chosen = Some(colors);
+                    if card(ui, name, colors, visible == colors, p).clicked() {
+                        chosen = Some(((*name).to_owned(), colors));
                     }
                 }
-                for (i, theme) in self.themes.iter().enumerate() {
-                    let active = self.colors == theme.colors;
+                for (i, theme) in self.prefs.themes.iter().enumerate() {
+                    let active = visible == theme.colors;
                     let response = card(ui, &theme.name, theme.colors, active, p);
                     let corner = Rect::from_min_size(
                         response.rect.right_top() + vec2(-28.0, 2.0),
@@ -43,43 +46,61 @@ impl RnrApp {
                         }
                     }
                     if response.clicked() {
-                        chosen = Some(theme.colors);
+                        chosen = Some((theme.name.clone(), theme.colors));
                     }
                 }
             });
             if let Some(i) = delete {
-                let theme = self.themes.remove(i);
+                let theme = self.prefs.themes.remove(i);
                 self.notify(format!("Se borró el tema \"{}\".", theme.name));
                 self.save_config();
-            } else if let Some(colors) = chosen {
-                self.colors = colors;
+            } else if let Some((name, colors)) = chosen {
+                self.choose_theme(ui.ctx(), name, colors);
             }
 
             ui.add_space(8.0);
             self.draw_modes(ui, p);
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Tus colores").font(display(17.0)).color(p.mark));
+            // Editar los colores muestra los propios, aunque el modo tenga tema.
+            let before = self.prefs.colors;
             for (color, name, detail) in [
-                (&mut self.colors.columns, "Columnas", "Biblioteca, cola y barra inferior."),
-                (&mut self.colors.center, "Centro", "Inicio, listas y búsqueda."),
-                (&mut self.colors.text, "Texto", "Letras e iconos."),
-                (&mut self.colors.accent, "Resaltado", "Títulos, controles y lo activo."),
+                (&mut self.prefs.colors.columns, "Columnas", "Biblioteca, cola y barra inferior."),
+                (&mut self.prefs.colors.center, "Centro", "Inicio, listas y búsqueda."),
+                (&mut self.prefs.colors.text, "Texto", "Letras e iconos."),
+                (&mut self.prefs.colors.accent, "Resaltado", "Títulos, controles y lo activo."),
             ] {
                 color_row(ui, color, name, detail, p);
             }
             ui.horizontal(|ui| {
                 slider_colors(ui, p);
-                ui.add(Slider::new(&mut self.colors.blend, 0..=100).suffix("%"));
+                ui.add(Slider::new(&mut self.prefs.colors.blend, 0..=100).suffix("%"));
                 ui.label("Mezcla");
                 ui.colored_label(p.muted, "Funde las columnas con el centro.");
             });
             ui.colored_label(p.muted, "Ejemplos: #6495ed, rgb(100, 149, 237), hsl(219, 79%, 66%)");
+            if self.prefs.colors != before {
+                let dark = system_dark(ui.ctx());
+                if let Some(slot) = self.prefs.appearance.slot_mut(dark).filter(|slot| slot.is_some()) {
+                    *slot = None;
+                    self.save_config();
+                }
+            }
             self.draw_save_theme(ui, p);
             ui.add_space(12.0);
         });
         // Guardar al soltar, no en cada paso mientras se arrastra.
-        if self.colors != self.saved_colors && !ui.input(|i| i.pointer.any_down()) {
-            self.saved_colors = self.colors;
+        if self.prefs.colors != self.saved_colors && !ui.input(|i| i.pointer.any_down()) {
+            self.saved_colors = self.prefs.colors;
+            self.save_config();
+        }
+    }
+
+    /// Pone un tema. Si el modo vigente tiene tema, el elegido pasa a ser ese tema.
+    pub(super) fn choose_theme(&mut self, ctx: &egui::Context, name: String, colors: Colors) {
+        self.prefs.colors = colors;
+        if let Some(slot) = self.prefs.appearance.slot_mut(system_dark(ctx)).filter(|slot| slot.is_some()) {
+            *slot = Some(name);
             self.save_config();
         }
     }
@@ -87,21 +108,41 @@ impl RnrApp {
     /// Qué tema va en el modo claro y cuál en el oscuro.
     fn draw_modes(&mut self, ui: &mut Ui, p: &Palette) {
         ui.label(egui::RichText::new("Claro y oscuro").font(display(17.0)).color(p.mark));
-        let mut look = self.appearance.clone();
+        let mut look = self.prefs.appearance.clone();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for (mode, label) in
-                [(Mode::System, "Como el sistema"), (Mode::Light, "Siempre claro"), (Mode::Dark, "Siempre oscuro")]
-            {
+            for (mode, label) in [
+                (Mode::System, "Como el sistema"),
+                (Mode::Light, "Siempre claro"),
+                (Mode::Dark, "Siempre oscuro"),
+                (Mode::Schedule, "Por horario"),
+            ] {
                 if chip(ui, label, look.mode == mode, p) {
                     look.mode = mode;
                 }
             }
         });
+        if look.mode == Mode::Schedule {
+            for (label, minutes) in
+                [("Claro desde", &mut look.light_at), ("Oscuro desde", &mut look.dark_at)]
+            {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(label)
+                        .width(90.0)
+                        .selected_text(clock(*minutes))
+                        .show_ui(ui, |ui| {
+                            for step in (0..24 * 60).step_by(30) {
+                                ui.selectable_value(minutes, step, clock(step));
+                            }
+                        });
+                    ui.label(label);
+                });
+            }
+        }
         let names: Vec<String> = BUILT_IN
             .iter()
             .map(|(name, _)| (*name).to_owned())
-            .chain(self.themes.iter().map(|theme| theme.name.clone()))
+            .chain(self.prefs.themes.iter().map(|theme| theme.name.clone()))
             .collect();
         for (label, choice) in
             [("Tema en modo claro", &mut look.light), ("Tema en modo oscuro", &mut look.dark)]
@@ -127,10 +168,10 @@ impl RnrApp {
         }
         ui.colored_label(
             p.muted,
-            "Sin elegir, ese modo usa el tema de arriba. Mientras un modo tenga tema,              los colores de abajo cambian el tema de arriba, no el que se ve.",
+            "Sin elegir, ese modo usa tus colores. Elegir un tema arriba lo asigna al modo que se ve ahora; editar tus colores lo deja sin elegir.",
         );
-        if look != self.appearance {
-            self.appearance = look;
+        if look != self.prefs.appearance {
+            self.prefs.appearance = look;
             self.save_config();
         }
     }
@@ -149,13 +190,13 @@ impl RnrApp {
                 return;
             }
             let taken = BUILT_IN.iter().any(|(other, _)| *other == name)
-                || self.themes.iter().any(|theme| theme.name == name);
+                || self.prefs.themes.iter().any(|theme| theme.name == name);
             if taken {
                 self.notify(format!("Ya hay un tema llamado \"{name}\"."));
                 return;
             }
             self.notify(format!("Se guardó el tema \"{name}\"."));
-            self.themes.push(Theme { name, colors: self.colors });
+            self.prefs.themes.push(Theme { name, colors: self.prefs.colors });
             self.theme_name.clear();
             self.save_config();
         });
@@ -234,4 +275,9 @@ fn color_row(ui: &mut Ui, color: &mut [u8; 3], name: &str, detail: &str, p: &Pal
         ui.label(name);
         ui.colored_label(p.muted, detail);
     });
+}
+
+/// `HH:MM` de un minuto del día.
+fn clock(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }

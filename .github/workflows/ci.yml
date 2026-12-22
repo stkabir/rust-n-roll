@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      # El proyecto depende de Veeet por ruta (`../music-player`): se baja al lado.
+      - uses: actions/checkout@v4
+        with:
+          path: rust-n-roll
+      - uses: actions/checkout@v4
+        with:
+          repository: stkabir/veeet
+          path: music-player
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-n-roll
+
+      - name: Clippy
+        working-directory: rust-n-roll
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        working-directory: rust-n-roll
+        # Los que usan la red o Spotify están marcados con #[ignore].
+        run: cargo test

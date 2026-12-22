@@ -8,8 +8,6 @@ use eframe::egui::containers::menu::{MenuConfig, SubMenu, SubMenuButton};
 
 use super::theme::{body, visuals, Palette};
 
-pub const ROW_HEIGHT: f32 = 38.0;
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Play,
@@ -453,47 +451,6 @@ pub fn text_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, al
     ui.painter().galley(pos2(x, y), galley, color);
 }
 
-/// Fila de lista: título, detalle y un dato corto a la derecha.
-pub fn row(ui: &mut Ui, title: &str, detail: &str, end: &str, current: bool, p: &Palette) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    if !ui.is_rect_visible(rect) {
-        return response;
-    }
-    if response.contains_pointer() {
-        ui.painter().rect_filled(rect, 8.0, p.raised);
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            6.0,
-            Stroke::new(1.5, p.accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let mut inner = rect.shrink2(vec2(12.0, 0.0));
-    if !end.is_empty() {
-        let end_rect = inner.with_min_x(inner.right() - 48.0);
-        text_in(ui, end_rect, end, body(13.0), p.muted, Align::Max);
-        inner.max.x -= 60.0;
-    }
-    let mut title_rect = inner;
-    if !detail.is_empty() {
-        let split = inner.left() + inner.width() * 0.58;
-        title_rect.max.x = split - 12.0;
-        text_in(ui, inner.with_min_x(split), detail, body(13.0), p.muted, Align::Min);
-    }
-    if current {
-        let center = title_rect.left_center() + vec2(7.0, 0.0);
-        paint_icon(ui.painter(), center, Icon::Wave, p.mark);
-        title_rect.min.x += 24.0;
-    }
-    let color = if current { p.mark } else { p.ink };
-    text_in(ui, title_rect, title, body(14.0), color, Align::Min);
-    describe(&response, title);
-    response
-}
-
 /// Botón que cambia entre filas y cuadrícula. Devuelve si se usó.
 pub fn grid_toggle(ui: &mut Ui, grid: &mut bool, p: &Palette) -> bool {
     let (icon, label) =
@@ -623,15 +580,54 @@ fn menu_shadow(p: &Palette) -> egui::Shadow {
     egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: p.track.gamma_multiply(0.35) }
 }
 
-/// Opción de un menú. La elegida lleva el color de lo activo y una marca.
-pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    if response.hovered() || response.has_focus() {
+/// Alto de una opción de menú.
+const ITEM_HEIGHT: f32 = 34.0;
+/// Ancho de los submenús.
+const SUBMENU_WIDTH: f32 = 190.0;
+
+/// Lo que va antes del texto de una opción.
+#[derive(Clone, Copy)]
+pub enum Lead {
+    None,
+    Icon(Icon),
+    /// Muestra de un tema: fondo y acento.
+    Swatch(Color32, Color32),
+}
+
+/// Fondo de la opción y su marca a la izquierda. Devuelve dónde va el texto.
+fn menu_row(ui: &Ui, rect: Rect, lit: bool, lead: Lead, color: Color32, p: &Palette) -> Rect {
+    if lit {
         ui.painter().rect_filled(rect, ITEM_RADIUS, p.raised);
     }
-    let color = if selected { p.mark } else { p.ink };
     let mut text = rect.shrink2(vec2(ITEM_INDENT, 0.0));
+    let spot = pos2(text.left() + 9.0, text.center().y);
+    match lead {
+        Lead::None => {}
+        Lead::Icon(icon) => paint_icon_scaled(ui.painter(), spot, icon, color, 0.85),
+        Lead::Swatch(fill, accent) => {
+            ui.painter().circle_filled(spot, 8.0, fill);
+            ui.painter().circle_stroke(spot, 8.0, Stroke::new(1.0, p.line));
+            ui.painter().circle_filled(spot + vec2(3.0, 3.0), 3.5, accent);
+        }
+    }
+    if !matches!(lead, Lead::None) {
+        text.min.x += 28.0;
+    }
+    text
+}
+
+/// Opción de un menú. La elegida lleva el color de lo activo y una marca.
+pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool {
+    menu_item_with(ui, Lead::None, label, selected, p)
+}
+
+/// Opción con icono o muestra de color a la izquierda.
+pub fn menu_item_with(ui: &mut Ui, lead: Lead, label: &str, selected: bool, p: &Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ITEM_HEIGHT), Sense::click());
+    let color = if selected { p.mark } else { p.ink };
+    let lit = response.hovered() || response.has_focus();
+    let mut text = menu_row(ui, rect, lit, lead, color, p);
     if selected {
         let c = text.right_center() - vec2(6.0, 0.0);
         let check = vec![c + vec2(-5.0, 0.0), c + vec2(-1.5, 3.5), c + vec2(5.0, -4.0)];
@@ -639,7 +635,26 @@ pub fn menu_item(ui: &mut Ui, label: &str, selected: bool, p: &Palette) -> bool 
         text.max.x -= 20.0;
     }
     text_in(ui, text, label, body(13.5), color, Align::Min);
-    describe(&response, label);
+    response.widget_info(|| WidgetInfo::selected(Role::MenuItemRadio, true, selected, label));
+    response.clicked()
+}
+
+/// Opción que se prende y se apaga, con un interruptor a la derecha: no se
+/// confunde con elegir una de varias.
+pub fn menu_toggle(ui: &mut Ui, lead: Lead, label: &str, on: bool, p: &Palette) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ITEM_HEIGHT), Sense::click());
+    let lit = response.hovered() || response.has_focus();
+    let mut text = menu_row(ui, rect, lit, lead, p.ink, p);
+    let t = ui.ctx().animate_bool_with_time(response.id, on, 0.12);
+    let track = Rect::from_center_size(text.right_center() - vec2(14.0, 0.0), vec2(28.0, 16.0));
+    let fill = if on { p.accent } else { p.line };
+    ui.painter().rect_filled(track, 8.0, fill);
+    let knob = pos2(egui::lerp(track.left() + 8.0..=track.right() - 8.0, t), track.center().y);
+    ui.painter().circle_filled(knob, 6.0, if on { p.on_accent } else { p.muted });
+    text.max.x = track.left() - 8.0;
+    text_in(ui, text, label, body(13.5), p.ink, Align::Min);
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, label));
     response.clicked()
 }
 
@@ -652,8 +667,21 @@ pub fn menu_group(
     p: &Palette,
     add: impl FnOnce(&mut Ui),
 ) {
+    menu_group_with(ui, Lead::None, label, "", has_active, p, add);
+}
+
+/// Submenú con icono y, a la derecha, lo elegido dentro: se lee sin abrirlo.
+pub fn menu_group_with(
+    ui: &mut Ui,
+    lead: Lead,
+    label: &str,
+    value: &str,
+    has_active: bool,
+    p: &Palette,
+    add: impl FnOnce(&mut Ui),
+) {
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), ITEM_HEIGHT), Sense::click());
     // El submenú se pinta aparte y no hereda el estilo del menú.
     let mut menu_visuals = visuals(p);
     menu_visuals.popup_shadow = menu_shadow(p);
@@ -673,18 +701,25 @@ pub fn menu_group(
     let open = SubMenu::new()
         .config(config)
         .show(ui, &response, |ui| {
-            ui.set_width(150.0);
+            ui.set_width(SUBMENU_WIDTH);
             add(ui);
         })
         .is_some();
-    if open || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, ITEM_RADIUS, p.raised);
-    }
     let color = if has_active { p.mark } else { p.ink };
-    let text = rect.shrink2(vec2(ITEM_INDENT, 0.0));
-    text_in(ui, text, label, body(13.5), color, Align::Min);
+    let lit = open || response.hovered() || response.has_focus();
+    let mut text = menu_row(ui, rect, lit, lead, color, p);
     let arrow = Rect::from_center_size(text.right_center() - vec2(6.0, 0.0), vec2(14.0, 14.0));
-    ui.painter().add(SubMenuButton::arrow_shape(arrow, color));
+    ui.painter().add(SubMenuButton::arrow_shape(arrow, p.muted));
+    text.max.x = arrow.left() - 6.0;
+    if !value.is_empty() {
+        // El valor cede espacio al nombre, que es lo que se busca.
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), body(13.5), color);
+        let room = (text.width() - galley.size().x - 12.0).max(0.0);
+        let place = text.with_min_x(text.right() - room);
+        text_in(ui, place, value, body(12.5), p.muted, Align::Max);
+        text.max.x = place.left();
+    }
+    text_in(ui, text, label, body(13.5), color, Align::Min);
     describe(&response, label);
 }
 
@@ -699,6 +734,14 @@ pub fn menu_note(ui: &mut Ui, text: &str, p: &Palette) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(ITEM_INDENT as i8, 6))
         .show(ui, |ui| ui.add(egui::Label::new(egui::RichText::new(text).color(p.muted)).wrap()));
+}
+
+/// Título de una parte de un menú: chico y en mayúsculas, para que no se
+/// confunda con una opción.
+pub fn menu_heading(ui: &mut Ui, text: &str, p: &Palette) {
+    egui::Frame::new().inner_margin(egui::Margin { left: ITEM_INDENT as i8, right: 0, top: 6, bottom: 2 }).show(ui, |ui| {
+        ui.label(egui::RichText::new(text.to_uppercase()).font(body(11.0)).color(p.muted));
+    });
 }
 
 /// Mensaje centrado para vistas vacías.

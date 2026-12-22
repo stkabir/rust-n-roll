@@ -19,6 +19,9 @@ pub struct Song {
     pub album: String,
     pub album_artist: String,
     pub track: Option<u32>,
+    pub year: Option<u32>,
+    /// Vacío si no se conoce.
+    pub genre: String,
     /// Segundos; 0 si no se conoce.
     pub duration: f32,
     /// URL o archivo del que sale la portada.
@@ -57,8 +60,12 @@ impl Song {
 
     /// Todas las palabras aparecen en el título, el artista o el álbum.
     pub fn matches(&self, words: &[String]) -> bool {
-        let text = fold(&format!("{} {} {}", self.title, self.artist, self.album));
-        words.iter().all(|w| text.contains(w))
+        self.search_key().score(words).is_some()
+    }
+
+    /// Textos plegados en los que se busca. Se calculan una vez por canción.
+    pub fn search_key(&self) -> SearchKey {
+        SearchKey { title: fold(&self.title), artist: fold(&self.artist), album: fold(&self.album) }
     }
 }
 
@@ -111,6 +118,82 @@ pub struct Group {
 }
 
 /// Minúsculas y sin acentos, para comparar y ordenar.
+/// Título, artista y álbum plegados, para buscar sin recalcularlos.
+#[derive(Clone, Debug, Default)]
+pub struct SearchKey {
+    title: String,
+    artist: String,
+    album: String,
+}
+
+impl SearchKey {
+    /// Qué tan bien coincide con todas las palabras (ya plegadas); `None` si
+    /// alguna no aparece. Pesa más el título, luego el artista y el álbum, y
+    /// el inicio de una palabra más que el medio. Una palabra de 4 letras o
+    /// más admite un error de tipeo.
+    pub fn score(&self, words: &[String]) -> Option<u32> {
+        words.iter().map(|word| self.word_score(word)).sum()
+    }
+
+    fn word_score(&self, word: &str) -> Option<u32> {
+        let fields = [(&self.title, 3), (&self.artist, 2), (&self.album, 1)];
+        let mut best = 0;
+        for (text, weight) in fields {
+            let found = if text.split_whitespace().any(|token| token == word) {
+                12
+            } else if text.split_whitespace().any(|token| token.starts_with(word)) {
+                8
+            } else if text.contains(word) {
+                4
+            } else {
+                0
+            };
+            best = best.max(found * weight);
+        }
+        if best > 0 {
+            return Some(best);
+        }
+        // Sin coincidencia exacta: un error de tipeo, con poco peso.
+        let typo = word.chars().count() >= 4
+            && fields.iter().any(|(text, _)| text.split_whitespace().any(|token| one_typo_prefix(word, token)));
+        typo.then_some(1)
+    }
+}
+
+/// ¿`word` es el inicio de `token` con a lo más un error (letra de más, de
+/// menos, cambiada o dos letras al revés)?
+fn one_typo_prefix(word: &str, token: &str) -> bool {
+    let word: Vec<char> = word.chars().collect();
+    let token: Vec<char> = token.chars().collect();
+    // Se compara contra los inicios de `token` de largo parecido.
+    (word.len().saturating_sub(1)..=word.len() + 1)
+        .filter(|&len| len > 0 && len <= token.len())
+        .any(|len| within_one_edit(&word, &token[..len]))
+}
+
+fn within_one_edit(a: &[char], b: &[char]) -> bool {
+    match a.len() as isize - b.len() as isize {
+        0 => {
+            let diff: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+            match diff[..] {
+                [] | [_] => true,
+                // Dos letras al revés.
+                [i, j] => j == i + 1 && a[i] == b[j] && a[j] == b[i],
+                _ => false,
+            }
+        }
+        1 => one_deletion(a, b),
+        -1 => one_deletion(b, a),
+        _ => false,
+    }
+}
+
+/// ¿Quitando una letra de `long` queda `short`?
+fn one_deletion(long: &[char], short: &[char]) -> bool {
+    let start = long.iter().zip(short).take_while(|(a, b)| a == b).count();
+    long[start + 1..] == short[start..]
+}
+
 pub fn fold(text: &str) -> String {
     text.to_lowercase()
         .chars()
@@ -196,6 +279,38 @@ pub fn artists(songs: &[Song]) -> Vec<Group> {
     let mut groups: Vec<Group> = groups.into_values().collect();
     groups.sort_by_cached_key(|g| fold(&g.title));
     groups
+}
+
+/// Agrupa por género. Una canción con varios ("Rock; Pop") va en cada uno.
+pub fn genres(songs: &[Song]) -> Vec<Group> {
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for song in songs {
+        for name in song.genre.split([';', '/', ',']).map(str::trim).filter(|g| !g.is_empty()) {
+            groups
+                .entry(fold(name))
+                .or_insert_with(|| Group { title: name.to_owned(), detail: String::new(), songs: Vec::new() })
+                .songs
+                .push(song.clone());
+        }
+    }
+    let mut genres: Vec<Group> = groups.into_values().collect();
+    genres.sort_by_cached_key(|g| fold(&g.title));
+    genres
+}
+
+/// Agrupa por año, del más nuevo al más viejo.
+pub fn years(songs: &[Song]) -> Vec<Group> {
+    let mut groups: BTreeMap<u32, Vec<Song>> = BTreeMap::new();
+    for song in songs {
+        if let Some(year) = song.year.filter(|&y| y > 0) {
+            groups.entry(year).or_default().push(song.clone());
+        }
+    }
+    groups
+        .into_iter()
+        .rev()
+        .map(|(year, songs)| Group { title: year.to_string(), detail: String::new(), songs })
+        .collect()
 }
 
 /// Agrupa los archivos según la carpeta donde están.
@@ -292,5 +407,46 @@ pub mod tests {
         let song = song("x", "La ingrata", 1);
         assert!(song.matches(&["ingrata".into(), "cafe".into()]));
         assert!(!song.matches(&["otra".into()]));
+    }
+
+    #[test]
+    fn title_matches_rank_above_album_matches() {
+        let words = |text: &str| -> Vec<String> { fold(text).split_whitespace().map(str::to_owned).collect() };
+        let in_title = song("a", "Eres", 1).search_key();
+        let mut in_album = song("b", "Otra", 1);
+        in_album.album = "Eres".into();
+        let in_album = in_album.search_key();
+        assert!(in_title.score(&words("eres")) > in_album.score(&words("eres")));
+        // El inicio de una palabra pesa más que el medio.
+        let start = song("c", "Ingrata", 1).search_key();
+        let middle = song("d", "Pingrata", 1).search_key();
+        assert!(start.score(&words("ingr")) > middle.score(&words("ingr")));
+    }
+
+    #[test]
+    fn songs_group_by_genre_and_year() {
+        let mut a = song("a", "Uno", 1);
+        (a.genre, a.year) = ("Rock; Pop".into(), Some(1994));
+        let mut b = song("b", "Dos", 2);
+        (b.genre, b.year) = ("rock".into(), Some(2003));
+        let c = song("c", "Tres", 3);
+        let genres = genres(&[a.clone(), b.clone(), c.clone()]);
+        let names: Vec<(&str, usize)> = genres.iter().map(|g| (g.title.as_str(), g.songs.len())).collect();
+        assert_eq!(names, [("Pop", 1), ("Rock", 2)]);
+        let years = years(&[a, b, c]);
+        let names: Vec<&str> = years.iter().map(|g| g.title.as_str()).collect();
+        assert_eq!(names, ["2003", "1994"]);
+    }
+
+    #[test]
+    fn one_typo_is_forgiven_in_longer_words() {
+        let key = song("x", "La ingrata", 1).search_key();
+        let words = |text: &str| -> Vec<String> { vec![text.to_owned()] };
+        assert!(key.score(&words("ingarta")).is_some(), "letras al revés");
+        assert!(key.score(&words("ingrta")).is_some(), "falta una letra");
+        assert!(key.score(&words("inngrata")).is_some(), "sobra una letra");
+        assert!(key.score(&words("tacvva")).is_some(), "una letra cambiada, en el artista");
+        assert!(key.score(&words("inxyata")).is_none(), "dos errores");
+        assert!(key.score(&words("lx")).is_none(), "palabras cortas, exactas");
     }
 }

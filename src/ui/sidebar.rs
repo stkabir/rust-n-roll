@@ -6,7 +6,7 @@ use eframe::egui::{
 
 use super::songs::{media_card, media_row, paint_cover, HEIGHT};
 use super::theme::{body, display, Palette};
-use super::transport::tools_fit;
+use super::transport::BarTool;
 use super::widgets::{
     action_at, chip, describe, empty, grid_cells, grid_toggle, icon_button, menu, menu_item, menu_line, menu_note,
     paint_icon, scroll_grid, scroll_rows, text_in, Icon, CARD_GAP,
@@ -15,6 +15,7 @@ use crate::app::{song_count, Page, PlayingFrom, PlaylistSource, RnrApp, Tab};
 use crate::art::ArtCache;
 use crate::avatar::Source;
 use crate::spotify::LibraryStatus;
+use crate::text;
 
 const ACCOUNT_HEIGHT: f32 = 52.0;
 /// Ancho mínimo de las tarjetas en la columna.
@@ -41,7 +42,7 @@ impl RnrApp {
                 self.open_search();
             }
             let row = ui.available_rect_before_wrap();
-            if nav(ui, Icon::Library, "Biblioteca", self.page == Page::Songs, rail, p) {
+            if nav(ui, Icon::Library, text::LIBRARY, self.page == Page::Songs, rail, p) {
                 self.show_tracks(Page::Songs);
             }
             if rail {
@@ -58,7 +59,7 @@ impl RnrApp {
             let layout = Layout::left_to_right(Align::Center);
             let mut corner = ui.new_child(UiBuilder::new().max_rect(place).layout(layout));
             corner.spacing_mut().item_spacing.x = 0.0;
-            if grid_toggle(&mut corner, &mut self.grid_library, p) {
+            if grid_toggle(&mut corner, &mut self.prefs.grid_library, p) {
                 self.save_config();
             }
             self.draw_add_button(&mut corner, p);
@@ -77,7 +78,7 @@ impl RnrApp {
         egui::Image::new(&self.logo).paint_at(ui, logo);
         if !rail {
             let name = Rect::from_min_max(logo.right_top() + vec2(10.0, 0.0), rect.max - vec2(40.0, 8.0));
-            text_in(ui, name, "Rust'n'Roll", display(18.0), p.mark, Align::Min);
+            text_in(ui, name, text::APP_NAME, display(18.0), p.mark, Align::Min);
         }
         let toggled = if rail {
             !narrow && icon_button(ui, Icon::Sidebar, "Abrir columna", false, p).clicked()
@@ -87,7 +88,7 @@ impl RnrApp {
             icon_button(&mut corner, Icon::Sidebar, "Minimizar columna", false, p).clicked()
         };
         if toggled {
-            self.mini_sidebar = !self.mini_sidebar;
+            self.prefs.mini_sidebar = !self.prefs.mini_sidebar;
             self.save_config();
         }
     }
@@ -104,31 +105,37 @@ impl RnrApp {
             if menu_item(ui, "Importar lista…", false, p) {
                 self.import_playlist();
             }
-            if !self.music_folders.is_empty() && menu_item(ui, "Actualizar biblioteca (F5)", false, p) {
+            if !self.prefs.music_folders.is_empty() && menu_item(ui, "Actualizar biblioteca (F5)", false, p) {
                 self.rescan_library();
             }
         });
     }
 
     fn draw_library(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            let podcasts = self.spotify.library == LibraryStatus::Ready && !self.spotify.is_offline();
-            for (tab, label) in [
-                (Tab::Playlists, "Listas"),
-                (Tab::Albums, "Álbumes"),
-                (Tab::Artists, "Artistas"),
-                (Tab::Podcasts, "Podcasts"),
-                (Tab::Folders, "Carpetas"),
-            ] {
-                if tab == Tab::Podcasts && !podcasts {
-                    continue;
-                }
-                if chip(ui, label, self.tab == tab, p) {
-                    self.tab = tab;
-                }
+        let podcasts = self.spotify.library == LibraryStatus::Ready && !self.spotify.is_offline();
+        let visible: Vec<Tab> = Tab::ALL
+            .into_iter()
+            .filter(|&tab| tab != Tab::Podcasts || podcasts)
+            .filter(|tab| !self.prefs.hidden_tabs.iter().any(|key| key == tab.key()))
+            .collect();
+        // La pestaña abierta se ocultó: pasa a la primera que se ve.
+        if !visible.contains(&self.tab) {
+            match visible.first() {
+                Some(&tab) => self.tab = tab,
+                None => return,
             }
-        });
+        }
+        // Con una sola pestaña no hace falta elegir.
+        if visible.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for &tab in &visible {
+                    if chip(ui, tab.label(), self.tab == tab, p) {
+                        self.tab = tab;
+                    }
+                }
+            });
+        }
         ui.add_space(6.0);
         match self.tab {
             Tab::Playlists => self.draw_playlists(ui, p),
@@ -136,6 +143,8 @@ impl RnrApp {
             Tab::Artists => self.draw_groups(ui, "Artista", p),
             Tab::Podcasts => self.draw_groups(ui, "Podcast", p),
             Tab::Folders => self.draw_groups(ui, "Carpeta", p),
+            Tab::Genres => self.draw_groups(ui, "Género", p),
+            Tab::Years => self.draw_groups(ui, "Año", p),
         }
     }
 
@@ -184,7 +193,7 @@ impl RnrApp {
             }
             describe(&response, &playlist.name);
             menu(Popup::context_menu(&response), 150.0, p, |ui| {
-                let label = if pinned[i] { "Dejar de fijar" } else { "Fijar" };
+                let label = if pinned[i] { text::UNPIN } else { text::PIN };
                 if menu_item(ui, label, false, p) {
                     pin = Some(playlist.source.clone());
                 }
@@ -206,7 +215,7 @@ impl RnrApp {
         let mut delete = None;
         let mut all = false;
         let current = self.opened_title();
-        let grid = self.grid_library;
+        let grid = self.prefs.grid_library;
         let pinned: Vec<bool> =
             self.playlists.iter().map(|list| self.is_pinned(&list.source)).collect();
         let mut pin = None;
@@ -221,14 +230,14 @@ impl RnrApp {
         let on_songs = self.page == Page::Songs;
         media_list(ui, "playlists", grid, playlists.len() + 1, |ui, i, cell| {
             let Some(i) = i.checked_sub(1) else {
-                let title = "Todas tus canciones";
+                let title = text::ALL_SONGS;
                 all = media(ui, cell, None, title, &count, on_songs, all_playing, art, p).clicked();
                 return;
             };
             let playlist = &playlists[i];
             let detail = match &playlist.source {
                 PlaylistSource::Liked | PlaylistSource::Spotify(_) => "Spotify",
-                PlaylistSource::File(_) => "En este equipo",
+                PlaylistSource::File(_) => text::ON_THIS_PC,
             };
             let key = playlist.art.as_deref();
             let active = playlist.name == current;
@@ -239,7 +248,7 @@ impl RnrApp {
                 Some(_) => response.rect.right_top() + vec2(-19.0, 19.0),
                 None => response.rect.right_center() - vec2(22.0, 0.0),
             };
-            let label = if pinned[i] { "Dejar de fijar" } else { "Fijar" };
+            let label = if pinned[i] { text::UNPIN } else { text::PIN };
             if action_at(ui, &response, spot, Icon::Pin, label, p) {
                 pin = Some(playlist.source.clone());
             } else if let PlaylistSource::File(path) = &playlist.source
@@ -275,6 +284,8 @@ impl RnrApp {
         let groups = match kind {
             "Artista" => &self.artists,
             "Carpeta" => &self.folders,
+            "Género" => &self.genres,
+            "Año" => &self.years,
             "Podcast" => &none,
             _ => &self.albums,
         };
@@ -306,7 +317,7 @@ impl RnrApp {
             .chain(remote.iter().map(|r| (r.name.clone(), r.detail.clone())))
             .map(|(title, detail)| self.plays(&PlayingFrom::Group(kind, title, detail)))
             .collect();
-        let (grid, art) = (self.grid_library, &mut self.art);
+        let (grid, art) = (self.prefs.grid_library, &mut self.art);
         media_list(ui, kind, grid, groups.len() + remote.len(), |ui, i, cell| {
             let Some(r) = i.checked_sub(groups.len()) else {
                 let group = &groups[i];
@@ -437,29 +448,27 @@ impl RnrApp {
 
     fn draw_account_menu(&mut self, ui: &mut Ui, p: &Palette) {
         match self.spotify.library {
-            LibraryStatus::LoggedOut | LibraryStatus::Failed(_) => {
-                if menu_item(ui, "Iniciar sesión en Spotify", false, p) {
-                    self.spotify.login();
-                    ui.close();
-                }
+            LibraryStatus::LoggedOut | LibraryStatus::Failed(_)
+                if menu_item(ui, "Iniciar sesión en Spotify", false, p) =>
+            {
+                self.spotify.login();
+                ui.close();
             }
-            LibraryStatus::LoginPending => {
-                if menu_item(ui, "Cancelar inicio de sesión", false, p) {
-                    self.spotify.cancel_login(LibraryStatus::LoggedOut);
-                    ui.close();
-                }
+            LibraryStatus::LoginPending if menu_item(ui, "Cancelar inicio de sesión", false, p) => {
+                self.spotify.cancel_login(LibraryStatus::LoggedOut);
+                ui.close();
             }
             _ => {}
         }
         // Ajustes tiene su engrane junto a la cuenta. Estas dos solo van aquí si
-        // no caben en la barra.
-        let pages = [("Ecualizador", Page::Equalizer), ("Temas", Page::Themes)];
-        let shown = !tools_fit(ui.ctx());
-        if shown {
-            for (label, page) in pages {
-                if menu_item(ui, label, self.page == page, p) {
+        // no están en la barra.
+        let pages = [(BarTool::Equalizer, Page::Equalizer), (BarTool::Themes, Page::Themes)];
+        let missing: Vec<_> = pages.into_iter().filter(|(tool, _)| !self.tool_shown(*tool)).collect();
+        if !missing.is_empty() {
+            for (tool, page) in missing {
+                if menu_item(ui, tool.label(), self.page == page, p) {
                     self.page = page;
-                    self.show_content();
+                    self.show_page();
                     ui.close();
                 }
             }

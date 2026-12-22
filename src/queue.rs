@@ -84,6 +84,11 @@ impl Queue {
         self.items.get(self.index?)
     }
 
+    /// Cambia los datos de las canciones sin moverlas de lugar.
+    pub fn patch(&mut self, f: impl FnMut(&mut Song)) {
+        self.items.iter_mut().for_each(f);
+    }
+
     pub fn index(&self) -> Option<usize> {
         self.index
     }
@@ -97,14 +102,22 @@ impl Queue {
         self.shuffle
     }
 
-    /// Revuelve lo que falta por sonar, o devuelve la cola a su orden.
+    /// Revuelve toda la cola, también lo que ya sonó: la actual pasa al inicio y
+    /// todas las demás quedan después, al azar. Apagado, devuelve la cola a su orden.
     pub fn set_shuffle(&mut self, on: bool) {
         if on == self.shuffle {
             return;
         }
         self.shuffle = on;
         if on {
-            self.shuffle_from(self.index.map_or(0, |i| i + 1));
+            let Some(i) = self.index else {
+                self.shuffle_from(0);
+                return;
+            };
+            self.items.swap(0, i);
+            self.order.swap(0, i);
+            self.index = Some(0);
+            self.shuffle_from(1);
             return;
         }
         let mut all: Vec<(usize, usize)> = self.order.iter().copied().zip(0..).collect();
@@ -375,6 +388,9 @@ mod tests {
         queue.set_shuffle(true);
         assert_eq!(queue.current().unwrap().title, "5");
         assert_ne!(titles(&queue), before);
+        // Revuelve todas, también las que estaban antes de la actual.
+        assert_eq!(queue.index(), Some(0));
+        assert_eq!(queue.upcoming().len(), 39);
 
         // Los cambios hechos con el aleatorio se conservan al apagarlo.
         queue.add_next(song("x", "x", 1));

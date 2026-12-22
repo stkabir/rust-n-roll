@@ -108,10 +108,10 @@ impl Smtc {
                 let _ = music.SetArtist(&HSTRING::from(artist));
                 let _ = music.SetAlbumTitle(&HSTRING::from(album));
             }
-            if let Some(bytes) = art {
-                if let Ok(reference) = thumb_reference(bytes) {
-                    let _ = display.SetThumbnail(&reference);
-                }
+            if let Some(bytes) = art
+                && let Ok(reference) = thumb_reference(bytes)
+            {
+                let _ = display.SetThumbnail(&reference);
             }
             let _ = display.Update();
         }

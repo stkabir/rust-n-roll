@@ -24,7 +24,7 @@ impl RnrApp {
         let song = self.queue.current().cloned();
 
         // El visor siempre es opaco: aparte, va en una franja sobre negro.
-        let stage = if self.karaoke_scene {
+        let stage = if self.prefs.karaoke_scene {
             self.paint_scene(ui, full);
             ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(120));
             full.with_max_y(full.bottom() - CONTROLS)
@@ -81,9 +81,9 @@ impl RnrApp {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let label =
-                    if self.karaoke_scene { "Visualizador aparte" } else { "Visualizador de fondo" };
-                if icon_button(ui, Icon::Scenes, label, self.karaoke_scene, p).clicked() {
-                    self.karaoke_scene = !self.karaoke_scene;
+                    if self.prefs.karaoke_scene { "Visualizador aparte" } else { "Visualizador de fondo" };
+                if icon_button(ui, Icon::Scenes, label, self.prefs.karaoke_scene, p).clicked() {
+                    self.prefs.karaoke_scene = !self.prefs.karaoke_scene;
                     self.save_config();
                 }
                 if icon_button(ui, Icon::Close, "Salir del karaoke (K)", false, p).clicked() {

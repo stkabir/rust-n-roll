@@ -1,8 +1,7 @@
 //! Ecualizador de 10 bandas (biquads de pico, RBJ) aplicado en el hilo de
 //! audio, después del resampler y antes del tap.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const EQ_BANDS: [f32; 10] = [
     31.5, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -17,7 +16,8 @@ pub const EQ_RANGE: f32 = 12.0;
 /// Parámetros compartidos entre UI y hilo de audio.
 pub struct EqShared {
     pub enabled: AtomicBool,
-    pub gains: Mutex<[f32; 10]>,
+    /// Ganancias en dB, como bits de `f32`: el hilo de audio las lee sin candado.
+    gains: [AtomicU32; 10],
     /// Se incrementa en cada cambio: los biquads se recalculan solo entonces.
     pub version: AtomicU64,
 }
@@ -26,19 +26,22 @@ impl EqShared {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
-            gains: Mutex::new([0.0; 10]),
+            gains: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
             version: AtomicU64::new(0),
         }
     }
 
     pub fn set(&self, enabled: bool, gains: [f32; 10]) {
         self.enabled.store(enabled, Ordering::Relaxed);
-        *self.gains.lock().unwrap() = gains;
-        self.version.fetch_add(1, Ordering::Relaxed);
+        for (slot, gain) in self.gains.iter().zip(gains) {
+            slot.store(gain.to_bits(), Ordering::Relaxed);
+        }
+        // Después de las ganancias: quien vea la versión nueva las ve todas.
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     pub fn gains(&self) -> [f32; 10] {
-        *self.gains.lock().unwrap()
+        std::array::from_fn(|band| f32::from_bits(self.gains[band].load(Ordering::Relaxed)))
     }
 }
 
@@ -156,7 +159,7 @@ impl EqStage {
     }
 
     pub fn update(&mut self, shared: &EqShared) {
-        let version = shared.version.load(Ordering::Relaxed);
+        let version = shared.version.load(Ordering::Acquire);
         if version == self.version {
             return;
         }

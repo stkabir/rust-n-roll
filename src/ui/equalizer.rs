@@ -11,6 +11,7 @@ use super::theme::{body, Palette};
 use super::widgets::{chip, empty, text_in};
 use crate::app::RnrApp;
 use crate::eq::{self, EQ_BANDS, EQ_LABELS, EQ_RANGE, GENRES, PRESETS};
+use crate::text;
 
 /// Lo que cabe en la gráfica, en dB: las bandas vecinas se suman.
 const VISIBLE: f32 = 16.0;
@@ -18,7 +19,7 @@ const VISIBLE: f32 = 16.0;
 impl RnrApp {
     pub(super) fn draw_equalizer(&mut self, ui: &mut Ui, p: &Palette) {
         let Some((eq, rate)) = self.engine.as_ref().map(|e| (e.eq(), e.output_rate())) else {
-            self.page_title(ui, "Ecualizador", p);
+            self.page_title(ui, text::EQUALIZER, p);
             empty(ui, "No hay dispositivo de audio.", p);
             return;
         };
@@ -28,10 +29,10 @@ impl RnrApp {
         let mut save = false;
 
         ui.horizontal(|ui| {
-            self.page_title(ui, "Ecualizador", p);
+            self.page_title(ui, text::EQUALIZER, p);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
-                save |= switch(ui, &mut enabled, "Ecualizador", p);
+                save |= switch(ui, &mut enabled, text::EQUALIZER, p);
                 ui.colored_label(p.muted, if enabled { "Activado" } else { "Apagado" });
             });
         });

@@ -5376,7 +5376,7 @@ dependencies = [
 
 [[package]]
 name = "rust-n-roll"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5402,6 +5402,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "toml",
  "tray-icon",

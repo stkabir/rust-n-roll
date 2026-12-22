@@ -7,15 +7,20 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use crate::text;
 
 /// Lo que se pide desde la bandeja o el teclado.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     Toggle,
     Next,
     Previous,
     Show,
     Quit,
+    /// Archivos que otra instancia pidió abrir.
+    Open(Vec<std::path::PathBuf>),
+    /// Pedido que no cambia nada.
+    Nothing,
 }
 
 pub struct Tray {
@@ -55,7 +60,7 @@ impl Tray {
         let (tx, wake) = (commands.clone(), ctx.clone());
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
             if let Some((_, command)) = ids.iter().find(|(id, _)| *id == *event.id()) {
-                let _ = tx.send(*command);
+                let _ = tx.send(command.clone());
                 wake.request_repaint();
             }
         })));
@@ -69,7 +74,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_tooltip("Rust'n'Roll")
+            .with_tooltip(text::APP_NAME)
             .with_icon(icon)
             .build()
             .inspect_err(|err| log::warn!("Bandeja del sistema: {err}"))
@@ -102,8 +107,8 @@ impl Hotkeys {
             (Code::ArrowLeft, Command::Previous),
         ]
         .map(|(code, command)| (HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), code), command));
-        for (key, _) in keys {
-            if let Err(err) = manager.register(key) {
+        for (key, _) in &keys {
+            if let Err(err) = manager.register(*key) {
                 log::warn!("No se pudo registrar el atajo {key:?}: {err}");
             }
         }
@@ -113,7 +118,7 @@ impl Hotkeys {
                 return;
             }
             if let Some((_, command)) = keys.iter().find(|(key, _)| key.id() == event.id) {
-                let _ = commands.send(*command);
+                let _ = commands.send(command.clone());
                 wake.request_repaint();
             }
         }));

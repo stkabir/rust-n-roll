@@ -86,29 +86,67 @@ pub enum Mode {
     System,
     Light,
     Dark,
+    /// Claro desde `light_at` y oscuro desde `dark_at`.
+    Schedule,
 }
 
 /// Qué tema va en el modo claro y cuál en el oscuro. Sin elegir, vale el
 /// tema predeterminado de la app.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
     pub mode: Mode,
     /// Nombre de un tema incluido o guardado.
     pub light: Option<String>,
     pub dark: Option<String>,
+    /// Minuto del día en que empieza el modo claro con `Mode::Schedule`.
+    pub light_at: u16,
+    /// Minuto del día en que empieza el modo oscuro con `Mode::Schedule`.
+    pub dark_at: u16,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { mode: Mode::System, light: None, dark: None, light_at: 7 * 60, dark_at: 19 * 60 }
+    }
+}
+
+/// Minutos desde la medianoche, en hora local.
+pub fn now_minutes() -> u16 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    (now.hour() * 60 + now.minute()) as u16
 }
 
 impl Appearance {
-    /// Colores del tema elegido para el modo vigente. `system_dark` es lo que
-    /// reporta el sistema; si no se sabe, no se cambia nada.
-    pub fn colors(&self, system_dark: Option<bool>, saved: &[Theme]) -> Option<Colors> {
-        let dark = match self.mode {
+    /// Si el modo vigente es el oscuro. `system_dark` es lo que reporta el
+    /// sistema; si no se sabe, `None`.
+    pub fn is_dark(&self, system_dark: Option<bool>) -> Option<bool> {
+        Some(match self.mode {
             Mode::Light => false,
             Mode::Dark => true,
             Mode::System => system_dark?,
-        };
-        let name = if dark { &self.dark } else { &self.light };
+            Mode::Schedule => {
+                let (light, dark, now) = (self.light_at, self.dark_at, now_minutes());
+                if light <= dark {
+                    !(light..dark).contains(&now)
+                } else {
+                    (dark..light).contains(&now)
+                }
+            }
+        })
+    }
+
+    /// El tema elegido para el modo vigente, si lo hay.
+    pub fn slot_mut(&mut self, system_dark: Option<bool>) -> Option<&mut Option<String>> {
+        let dark = self.is_dark(system_dark)?;
+        Some(if dark { &mut self.dark } else { &mut self.light })
+    }
+
+    /// Colores del tema elegido para el modo vigente. Si no se sabe el modo,
+    /// no se cambia nada.
+    pub fn colors(&self, system_dark: Option<bool>, saved: &[Theme]) -> Option<Colors> {
+        let name = if self.is_dark(system_dark)? { &self.dark } else { &self.light };
         find(name.as_deref()?, saved)
     }
 }

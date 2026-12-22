@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use lofty::file::TaggedFileExt;
+use lofty::picture::PictureType;
 
 /// Lado de la miniatura, en píxeles.
 const SIZE: u32 = 192;
@@ -43,7 +44,7 @@ impl ArtCache {
             let (pending, done) = (pending.clone(), done_tx.clone());
             std::thread::spawn(move || {
                 loop {
-                    let Ok(key) = pending.lock().unwrap().recv() else {
+                    let Ok(key) = pending.lock().unwrap_or_else(PoisonError::into_inner).recv() else {
                         return;
                     };
                     if let Some(image) = image(&key)
@@ -78,6 +79,14 @@ impl ArtCache {
         self.get(&format!("{BLUR_PREFIX}{key}"))
     }
 
+    /// Olvida la portada de este archivo en todos sus tamaños, para volver a
+    /// leerla la próxima vez que se pida.
+    pub fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+        self.entries.remove(&format!("{LARGE_PREFIX}{key}"));
+        self.entries.remove(&format!("{BLUR_PREFIX}{key}"));
+    }
+
     /// Recibe las portadas terminadas. Llamar una vez por cuadro.
     pub fn poll(&mut self, ctx: &egui::Context) {
         for (key, image) in self.done.try_iter() {
@@ -101,7 +110,9 @@ pub fn load(key: &str) -> Option<Vec<u8>> {
     let path = Path::new(key);
     let embedded = lofty::read_from_path(path).ok().and_then(|tagged| {
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-        Some(tag.pictures().first()?.data().to_vec())
+        let pictures = tag.pictures();
+        let front = pictures.iter().find(|p| p.pic_type() == PictureType::CoverFront);
+        Some(front.or(pictures.first())?.data().to_vec())
     });
     embedded.or_else(|| {
         ["cover.jpg", "folder.jpg", "cover.png"]
@@ -125,7 +136,7 @@ fn image(key: &str) -> Option<egui::ColorImage> {
     }
 }
 
-fn scale(bytes: &[u8], size: u32) -> Option<egui::ColorImage> {
+pub fn scale(bytes: &[u8], size: u32) -> Option<egui::ColorImage> {
     let image = image::load_from_memory(bytes).ok()?;
     let rgba = image
         .resize_to_fill(size, size, image::imageops::FilterType::Triangle)

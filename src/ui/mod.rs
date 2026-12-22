@@ -2,15 +2,20 @@
 //! derecha y la barra de reproducción abajo. Cada archivo aporta un `impl RnrApp`.
 
 mod equalizer;
+mod form;
+mod help;
 mod karaoke;
 mod library;
 mod lists;
 mod lyrics;
+mod quick;
 mod settings;
+pub use settings::SettingsTab;
 mod side;
 mod sidebar;
 pub mod songs;
 mod sources;
+pub mod tag_editor;
 mod themes;
 pub mod theme;
 pub mod tracks;
@@ -30,15 +35,35 @@ use veeet::viz::render::WaveRenderer;
 use veeet::viz::VisualPreset;
 
 use crate::app::{Page, RnrApp};
-use crate::config::Config;
+use crate::config::{BarStyle, CoverSize, CoverStyle};
+use songs::{cover_height, paint_scene_cover};
 use theme::{body, display, Palette};
 use widgets::{describe, icon_button, menu, menu_group, menu_item, menu_line, paint_icon, text_in, Icon};
+use crate::text;
 
 /// Por debajo de este ancho queda una sola columna.
 pub const COMPACT: f32 = 760.0;
 /// Ancho necesario para ver las dos columnas completas.
 const WIDE: f32 = 1000.0;
 const BAR_HEIGHT: f32 = 92.0;
+/// Alto de la barra de cristal y su separación de los bordes.
+const GLASS_HEIGHT: f32 = 80.0;
+const GLASS_GAP: f32 = 12.0;
+/// Ancho máximo de la canción y el artista junto a la carátula.
+const GLASS_TITLE: f32 = 480.0;
+/// Ancho fijo de los controles de reproducción y su progreso, al centro.
+const GLASS_PLAYER: f32 = 360.0;
+/// Lo mínimo que se deja a los botones de la esquina derecha.
+const GLASS_TOOLS_COMPACT: f32 = 190.0;
+/// Lado de la carátula junto a la barra de cristal.
+const GLASS_COVER_SMALL: f32 = 120.0;
+const GLASS_COVER: f32 = 168.0;
+const GLASS_COVER_LARGE: f32 = 216.0;
+/// Separación de la carátula con la orilla de la barra; junto con `GLASS_GAP`
+/// la deja a la misma distancia del borde izquierdo y del inferior.
+const GLASS_COVER_INSET: f32 = 4.0;
+/// Margen interior de la barra de cristal, con el que se alinea la carátula del visor.
+const GLASS_MARGIN: f32 = 16.0;
 /// Anchos posibles de las columnas izquierda y derecha.
 const LEFT: Rangef = Rangef { min: 200.0, max: 420.0 };
 const RIGHT: Rangef = Rangef { min: 260.0, max: 480.0 };
@@ -60,6 +85,10 @@ struct View {
     idle: bool,
     /// Dónde empieza la barra de reproducción.
     bar_top: f32,
+    /// Lo que ocupa la barra de cristal al fondo de la página.
+    inset: f32,
+    /// Borde izquierdo de la barra de cristal, para alinear la carátula del visor.
+    bar_left: Option<f32>,
 }
 
 impl RnrApp {
@@ -83,26 +112,30 @@ impl RnrApp {
         // columna abierta la deja fija.
         let fixed = !self.scene_big || self.sidebar_open || self.side_open;
         let shown = slide("bar-shown", fixed || self.near_bar(ui, full));
-        let bar_top = full.bottom() - (BAR_HEIGHT * shown).round();
+        // La de cristal flota sobre el centro: no le quita alto a las columnas.
+        let glass = self.prefs.bar_style == BarStyle::Glass;
+        let bar_height = if glass { GLASS_HEIGHT + 2.0 * GLASS_GAP } else { BAR_HEIGHT };
+        let bar_top = full.bottom() - (bar_height * shown).round();
         let bar = Rect::from_min_size(
             egui::pos2(full.left(), bar_top),
-            vec2(full.width(), BAR_HEIGHT),
+            vec2(full.width(), bar_height),
         );
-        let reserved = (BAR_HEIGHT * slide("bar-fixed", fixed)).round();
+        let reserved = if glass { 0.0 } else { (BAR_HEIGHT * slide("bar-fixed", fixed)).round() };
+        let inset = if glass { (bar_height * shown).round() } else { 0.0 };
         let content = full.with_max_y(full.bottom() - reserved);
 
         let right_open = slide("side-open", self.side_open && !compact);
         let left_open = slide("sidebar-open", self.sidebar_open);
         // Sin espacio para la columna completa, no se puede abrir.
         let narrow = compact || (self.side_open && full.width() < WIDE);
-        let rail = narrow || self.mini_sidebar;
+        let rail = narrow || self.prefs.mini_sidebar;
         // La izquierda cede a la derecha su espacio mínimo.
         let free = full.width() - CENTER;
         let left_width =
-            self.columns[0].min(free - RIGHT.min * right_open).clamp(LEFT.min, LEFT.max);
+            self.prefs.columns[0].min(free - RIGHT.min * right_open).clamp(LEFT.min, LEFT.max);
         let left_width = egui::lerp(left_width..=RAIL, slide("sidebar-rail", rail)).round();
         let right_width =
-            self.columns[1].min(free - left_width * left_open).clamp(RIGHT.min, RIGHT.max);
+            self.prefs.columns[1].min(free - left_width * left_open).clamp(RIGHT.min, RIGHT.max);
         let (left, rest) =
             content.split_left_right_at_x(content.left() + (left_width * left_open).round());
         let (center, right) = rest.split_left_right_at_x(rest.right() - (right_width * right_open).round());
@@ -135,7 +168,19 @@ impl RnrApp {
             floating: floating && !self.fullscreen,
             idle,
             bar_top,
+            inset,
+            bar_left: None,
         };
+        // De esquina a esquina: carátula, canción y la barra en una fila. La carátula y
+        // el título se quedan en su lugar; los controles bajan al ocultarse la barra.
+        let width = center.width() - 2.0 * GLASS_GAP;
+        let pill = Rect::from_min_size(
+            egui::pos2(center.left() + GLASS_GAP, full.bottom() - GLASS_GAP - GLASS_HEIGHT),
+            vec2(width, GLASS_HEIGHT),
+        );
+        let view = View { bar_left: glass.then_some(pill.left() + GLASS_MARGIN), ..view };
+        // Sobre el visor los botones van claros; sobre la página, con sus colores.
+        let over_scene = (self.scene_big || self.page_hidden) && !view.side;
         self.draw_center(ui, center, view, p, k);
         if right_open > 0.0 {
             paint_zone(ui, right, k);
@@ -150,7 +195,16 @@ impl RnrApp {
         if right_open == 1.0 {
             self.resize_column(ui, 1, right, k);
         }
-        if shown > 0.0 {
+        if glass {
+            let light = Palette::on_scene(self.shown);
+            let colors = if over_scene { &light } else { p };
+            let slid = pill.translate(vec2(0.0, bar_top + GLASS_GAP - pill.top()));
+            // El fondo de cristal: oscuro sobre el visor, del color de la página sobre ella.
+            let glass_fill = if over_scene { Color32::BLACK } else { p.far };
+            // Con la página a la vista, la carátula cabe en la barra y no tapa el contenido.
+            let big = ui.ctx().animate_bool_with_time_and_easing(Id::unique("scene-big"), over_scene, 0.2, easing::cubic_out);
+            self.draw_glass_bar(ui, pill, slid, shown, big, colors, p, glass_fill);
+        } else if shown > 0.0 {
             self.draw_bar(ui, bar, compact, k);
         }
         if !self.fullscreen {
@@ -160,6 +214,8 @@ impl RnrApp {
             window::resize_edges(ui, full);
         }
         self.draw_playlist_picker(ui, p);
+        self.draw_tag_editor(ui, p);
+        self.draw_help(ui, p);
         let banner = self.draw_connection_banner(ui, center, p);
         self.draw_notice(ui, center, p, if banner { 64.0 } else { 16.0 });
     }
@@ -176,13 +232,13 @@ impl RnrApp {
             ui.painter().vline(x, column.y_range(), Stroke::new(2.0, k.accent));
         }
         if response.double_clicked() {
-            self.columns[index] = Config::default().columns[index];
+            self.prefs.columns[index] = crate::config::UiPrefs::default().columns[index];
             self.save_config();
         } else if response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let width = if index == 0 { pointer.x - column.left() } else { column.right() - pointer.x };
-            self.columns[index] = width.clamp(limits.min, limits.max);
+            self.prefs.columns[index] = width.clamp(limits.min, limits.max);
         }
         if response.drag_stopped() {
             self.save_config();
@@ -210,28 +266,140 @@ impl RnrApp {
         region(ui, "transport", bar, bar, k, vec2(16.0, 10.0), |ui| self.draw_transport(ui, compact, k));
     }
 
+    /// Barra de cristal: la carátula en la esquina izquierda con la canción,
+    /// la reproducción al centro y los demás botones en la esquina derecha.
+    /// `pill` es su lugar; `slid`, el de los controles mientras la barra se oculta,
+    /// y `shown`, cuánto se ve. `big`, cuánto está ampliado el visor: sobre la
+    /// página, la carátula no sale de la barra.
+    /// `p` pinta los botones; `menus`, los menús que abren, que van sobre su propio
+    /// fondo y no sobre el visor.
+    /// `fill` es el color del fondo, que lleva la opacidad elegida.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glass_bar(
+        &mut self,
+        ui: &mut Ui,
+        pill: Rect,
+        slid: Rect,
+        shown: f32,
+        big: f32,
+        p: &Palette,
+        menus: &Palette,
+        fill: Color32,
+    ) {
+        let pixels = ui.pixels_per_point();
+        let (pill, slid) = (pill.round_to_pixels(pixels), slid.round_to_pixels(pixels));
+        if shown > 0.0 && self.prefs.glass_opacity > 0 {
+            let alpha = f32::from(self.prefs.glass_opacity) / 100.0 * shown;
+            ui.painter().rect_filled(slid, GLASS_HEIGHT / 2.0, fill.gamma_multiply(alpha));
+        }
+        if shown > 0.0 {
+            // Que los clics en la barra no lleguen al visor ni a la página.
+            ui.interact(slid, Id::unique("bar"), Sense::click_and_drag());
+        }
+        // Con el visor ampliado, la carátula, la canción y el artista aparecen juntos al
+        // mover el mouse, como el título del visor; los controles, solo cerca de la barra.
+        let recent = |at: Option<Instant>, time| at.is_some_and(|at| at.elapsed() < time);
+        let show_title = shown > 0.5
+            || self.prefs.keep_title
+            || recent(self.started_at, TITLE_START)
+            || recent(self.scene_hover, TITLE_HOVER);
+        let title_alpha = ui.ctx().animate_bool_with_time(Id::unique("glass-title"), show_title, 0.6);
+        let cover_alpha = if self.scene_big && !self.prefs.cover_always { title_alpha } else { 1.0 };
+
+        let song = self.queue.current().cloned();
+        let mut start = pill.left();
+        if let Some(song) = &song
+            && self.prefs.scene_cover != CoverStyle::None
+        {
+            // Sobre el visor, más grande que la barra: asentada abajo, sobresale hacia
+            // arriba, a la misma distancia del borde izquierdo que del inferior. Sobre
+            // la página, del alto de la barra.
+            let large = match self.prefs.glass_cover {
+                CoverSize::Small => GLASS_COVER_SMALL,
+                CoverSize::Medium => GLASS_COVER,
+                CoverSize::Large => GLASS_COVER_LARGE,
+            };
+            let side = egui::lerp(GLASS_HEIGHT - 2.0 * GLASS_COVER_INSET..=large, big).round();
+            // El casete es más bajo: dentro de la barra, centrado.
+            let lift = ((side - cover_height(self.prefs.scene_cover, side)) / 2.0 * (1.0 - big)).round();
+            let cover = Rect::from_min_size(
+                egui::pos2(pill.left() + GLASS_COVER_INSET, pill.bottom() - GLASS_COVER_INSET - side - lift),
+                vec2(side, side),
+            );
+            if cover_alpha > 0.0 {
+                let (style, angle) = (self.prefs.scene_cover, self.disc_angle);
+                let key = song.art.clone();
+                paint_scene_cover(ui, cover, key.as_deref(), style, &song.album, angle, cover_alpha, &mut self.art, p);
+            }
+            start = cover.right();
+        }
+        // La reproducción mide siempre lo mismo y va al centro; solo se recorre a la
+        // izquierda si no caben los botones de la derecha.
+        let tools_right = pill.right() - GLASS_MARGIN;
+        let mut player = Rect::from_center_size(pill.center(), vec2(GLASS_PLAYER, pill.height()));
+        let limit = tools_right - GLASS_TOOLS_COMPACT - 12.0;
+        if player.right() > limit {
+            player = player.translate(vec2(limit - player.right(), 0.0));
+        }
+        // Sin tapar la carátula: los botones que no quepan pasan al menú ⋯.
+        if player.left() < start + 12.0 {
+            player = player.translate(vec2(start + 12.0 - player.left(), 0.0));
+        }
+        // La canción y el artista, en el espacio entre la carátula y la reproducción.
+        if let Some(song) = &song
+            && title_alpha > 0.0
+        {
+            let left = start + GLASS_MARGIN;
+            let width = (player.left() - 16.0 - left).min(GLASS_TITLE);
+            if width >= 100.0 {
+                let text = Rect::from_min_size(egui::pos2(left, pill.top()), vec2(width, pill.height()));
+                let (bright, soft) = (p.mark.gamma_multiply(title_alpha), p.muted.gamma_multiply(title_alpha));
+                let artist = song.artist_label();
+                if artist.is_empty() {
+                    text_in(ui, text, &song.title, display(30.0), bright, Align::Min);
+                } else {
+                    let (above, below) = text.split_top_bottom_at_y(text.center().y + 8.0);
+                    text_in(ui, above.with_min_y(above.bottom() - 42.0), &song.title, display(30.0), bright, Align::Min);
+                    text_in(ui, below.with_max_y(below.top() + 26.0), artist, body(15.0), soft, Align::Min);
+                }
+            }
+        }
+        if shown <= 0.0 {
+            return;
+        }
+        let offset = vec2(0.0, slid.top() - pill.top());
+        let player = player.translate(offset);
+        region(ui, "transport", player, player, p, vec2(0.0, 6.0), |ui| self.draw_player(ui, p));
+        let tools = Rect::from_x_y_ranges(player.right() + 12.0..=tools_right, slid.y_range());
+        region(ui, "tools", tools, tools, p, egui::Vec2::ZERO, |ui| {
+            let builder = UiBuilder::new().max_rect(ui.max_rect()).layout(Layout::right_to_left(Align::Center));
+            ui.scope_builder(builder, |ui| self.draw_bar_tools(ui, p, menus));
+        });
+    }
+
     /// Visor arriba y página debajo. En ventanas angostas, la cola ocupa el
     /// lugar de la página.
     fn draw_center(&mut self, ui: &mut Ui, rect: Rect, view: View, p: &Palette, k: &Palette) {
-        let View { side, floating, idle, bar_top } = view;
+        let View { side, floating, idle, bar_top, inset, bar_left } = view;
         let t = ui.ctx().animate_bool_with_time_and_easing(
             Id::unique("scene-big"),
             (self.scene_big || self.page_hidden) && !side,
             0.2,
             easing::cubic_out,
         );
-        // El visor es más alto que el contenido, salvo cuando la cola va debajo.
+        // El visor es más alto que el contenido, salvo cuando la cola va debajo o
+        // en los ajustes, que necesitan lugar.
         let list = !side && matches!(self.page, Page::Songs | Page::Opened);
         let share = ui.ctx().animate_value_with_time(
             Id::unique("scene-share"),
-            if side { 0.35 } else if list { 0.55 } else { 0.6 },
+            if side || self.page == Page::Settings { 0.35 } else if list { 0.55 } else { 0.6 },
             0.2,
         );
         let height = egui::lerp(rect.height() * share..=rect.height(), t);
         let (scene, page) = rect.split_top_bottom_at_y(rect.top() + height);
         let scene = scene.round_to_pixels(ui.pixels_per_point());
         let free = scene.with_max_y(scene.bottom().min(bar_top));
-        self.draw_scene(ui, scene, free);
+        self.draw_scene(ui, scene, free, bar_left);
 
         let menu_open = egui::Popup::is_any_open(ui.ctx());
         if !side && !idle && (ui.rect_contains_pointer(free) || menu_open) {
@@ -241,24 +409,37 @@ impl RnrApp {
             if side {
                 paint_zone(ui, page, k);
                 let margin = vec2(side::SIDE_MARGIN, 12.0);
-                region(ui, "right-below", page, page, k, margin, |ui| self.draw_side(ui, k));
+                // Nada se dibuja debajo de los botones de la barra.
+                let inner = page.with_max_y(page.bottom() - inset);
+                region(ui, "right-below", inner, inner, k, margin, |ui| self.draw_side(ui, k));
             } else {
                 paint_zone(ui, page, p);
-                region(ui, "page", page, page, p, vec2(14.0, 4.0), |ui| self.draw_page(ui, p));
+                let inner = page.with_max_y(page.bottom() - inset);
+                region(ui, "page", inner, inner, p, vec2(14.0, 4.0), |ui| self.draw_page(ui, p));
             }
         }
-        if !side && !idle {
+        // Solo para ocultar: el contenido vuelve al elegir algo de la biblioteca o del menú.
+        if !side && !idle && !self.scene_big && !self.page_hidden {
             let above_bar = rect.with_max_y(rect.bottom().min(bar_top));
             self.draw_handle(ui, above_bar, scene.bottom(), p);
         }
     }
 
-    /// Botones sobre el visor: elegir escena y ampliarlo.
+    /// Botones sobre el visor, los que eligió el usuario, en una píldora oscura.
     fn draw_scene_buttons(&mut self, ui: &mut Ui, scene: Rect, floating: bool, p: &Palette) {
+        let tools: Vec<_> = self
+            .tools_of(transport::Strip::Scene)
+            .into_iter()
+            .filter(|&tool| self.tool_available(tool))
+            .collect();
+        if tools.is_empty() {
+            return;
+        }
         let light = Palette::on_scene(self.shown);
         let shift = if floating { window::BUTTONS_WIDTH + 14.0 } else { 0.0 };
-        let corner = scene.right_top() + vec2(-118.0 - shift, 16.0);
-        let pill = Rect::from_min_size(corner, vec2(108.0, 34.0));
+        let width = tools.iter().map(|tool| tool.width() - 2.0).sum::<f32>() + 6.0;
+        let corner = scene.right_top() + vec2(-10.0 - width - shift, 16.0);
+        let pill = Rect::from_min_size(corner, vec2(width, 34.0));
         ui.painter().rect_filled(pill, 17.0, Color32::from_black_alpha(140));
         let builder = UiBuilder::new()
             .id_salt("scene-buttons")
@@ -266,46 +447,56 @@ impl RnrApp {
             .layout(Layout::left_to_right(Align::Center));
         ui.scope_builder(builder, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let scenes = icon_button(ui, Icon::Scenes, "Escenas", false, &light);
-            if scenes.clicked() {
-                self.rescan_presets();
-            }
-            // Sigue abierto al elegir, para comparar escenas.
-            let popup = egui::Popup::menu(&scenes)
-                .gap(6.0)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-            let height = ui.ctx().content_rect().height() - 220.0;
-            menu(popup, 180.0, p, |ui| {
-                let shuffle = self.shuffle_cfg.enabled;
-                if menu_item(ui, "Aleatorio", shuffle, p) {
-                    self.set_scene_shuffle(!shuffle);
-                }
-                if shuffle && menu_item(ui, "Siguiente escena", false, p) {
-                    self.next_scene();
-                }
-                menu_line(ui, p);
-                egui::ScrollArea::vertical()
-                    .max_height(height)
-                    .min_scrolled_height(height)
-                    .show(ui, |ui| self.draw_scenes(ui, p));
-                menu_line(ui, p);
-                if menu_item(ui, "Editar en Veeet…", false, p) {
-                    self.open_in_veeet();
-                    ui.close();
-                }
-            });
-            if icon_button(ui, Icon::Lyrics, "Karaoke (K)", false, &light).clicked() {
-                self.set_karaoke(ui.ctx(), true);
-            }
-            let (icon, label) = if self.scene_big {
-                (Icon::Shrink, "Reducir visor")
-            } else {
-                (Icon::Expand, "Ampliar visor")
-            };
-            if icon_button(ui, icon, label, false, &light).clicked() {
-                self.toggle_scene();
+            for tool in tools {
+                self.draw_tool(ui, tool, &light, p);
             }
         });
+    }
+
+    /// Botón que abre el menú de escenas.
+    pub(super) fn draw_scenes_button(&mut self, ui: &mut Ui, p: &Palette, menus: &Palette) {
+        let scenes = icon_button(ui, Icon::Scenes, "Escenas", false, p);
+        if scenes.clicked() {
+            self.rescan_presets();
+        }
+        // Sigue abierto al elegir, para comparar escenas.
+        let popup = egui::Popup::menu(&scenes)
+            .gap(6.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu(popup, 180.0, menus, |ui| self.draw_scenes_menu(ui, menus));
+    }
+
+    /// Aleatorio, la lista de escenas y Veeet.
+    pub(super) fn draw_scenes_menu(&mut self, ui: &mut Ui, p: &Palette) {
+        let height = ui.ctx().content_rect().height() - 220.0;
+        let shuffle = self.prefs.scene_shuffle.enabled;
+        if menu_item(ui, text::SHUFFLE, shuffle, p) {
+            self.set_scene_shuffle(!shuffle);
+        }
+        if shuffle && menu_item(ui, "Siguiente escena", false, p) {
+            self.next_scene();
+        }
+        menu_line(ui, p);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .min_scrolled_height(height.min(360.0))
+            .show(ui, |ui| self.draw_scenes(ui, p));
+        menu_line(ui, p);
+        if menu_item(ui, "Editar en Veeet…", false, p) {
+            self.open_in_veeet();
+            ui.close();
+        }
+    }
+
+    /// Nombre corto de la escena que se ve.
+    pub(super) fn scene_name(&self) -> String {
+        let active = self.active_preset_id.as_deref();
+        self.presets
+            .iter()
+            .find(|entry| Some(entry.id.as_str()) == active)
+            .or_else(|| self.presets.first())
+            .map(|entry| short_name(&entry.name))
+            .unwrap_or_default()
     }
 
     fn draw_scenes(&mut self, ui: &mut Ui, p: &Palette) {
@@ -344,14 +535,6 @@ impl RnrApp {
         }
     }
 
-    fn toggle_scene(&mut self) {
-        if self.scene_big {
-            self.shrink_scene();
-        } else {
-            self.enlarge_scene();
-        }
-    }
-
     /// Botón en la unión del visor con el contenido, que minimiza la página o la trae.
     fn draw_handle(&mut self, ui: &mut Ui, rect: Rect, edge: f32, p: &Palette) {
         let y = edge.min(rect.bottom() - 18.0);
@@ -371,7 +554,7 @@ impl RnrApp {
         describe(&response, label);
         if response.on_hover_text(label).clicked() {
             if hidden {
-                self.show_content();
+                self.show_page();
             } else {
                 self.page_hidden = true;
             }
@@ -389,7 +572,8 @@ impl RnrApp {
     }
 
     /// El visor, en `rect`. `free` es la parte que ningún control tapa.
-    fn draw_scene(&mut self, ui: &mut Ui, rect: Rect, free: Rect) {
+    /// `bar_left` alinea la carátula y el título con la barra de cristal.
+    fn draw_scene(&mut self, ui: &mut Ui, rect: Rect, free: Rect, bar_left: Option<f32>) {
         self.paint_scene(ui, rect);
         let response = ui.interact(free, Id::unique("scene"), Sense::click_and_drag());
         if !self.fullscreen {
@@ -404,11 +588,27 @@ impl RnrApp {
             self.scene_hover = Some(Instant::now());
         }
         let recent = |at: Option<Instant>, time| at.is_some_and(|at| at.elapsed() < time);
-        let show = self.keep_title
+        let show = self.prefs.keep_title
             || recent(self.started_at, TITLE_START)
             || recent(self.scene_hover, TITLE_HOVER);
         let alpha = ui.ctx().animate_bool_with_time(Id::unique("scene-title"), show, 0.6);
-        let area = free.shrink2(vec2(28.0, 24.0));
+        let mut area = free.shrink2(vec2(28.0, 24.0));
+        if let Some(left) = bar_left {
+            // Justo encima de la barra, con su borde izquierdo.
+            area.min.x = left.clamp(free.left(), free.right() - 120.0);
+            area.max.y = free.bottom() - 6.0;
+        }
+        // La carátula va a la izquierda del título, centrada con él.
+        // Con la barra de cristal, la carátula va junto a ella y no en el visor.
+        let has_cover = self.prefs.scene_cover != CoverStyle::None
+            && self.queue.current().is_some()
+            && bar_left.is_none();
+        let side = (free.height() * 0.22).clamp(56.0, 120.0);
+        let cover = Rect::from_min_size(area.left_bottom() - vec2(0.0, side), vec2(side, side));
+        if has_cover {
+            area.min.x += side + 18.0;
+            area.max.y -= ((side - 70.0) / 2.0).max(0.0);
+        }
         let title = area.with_min_y(area.bottom() - 70.0).with_max_y(area.bottom() - 28.0);
         let artist = area.with_min_y(area.bottom() - 26.0);
         let painter = ui.painter().with_clip_rect(free);
@@ -421,10 +621,17 @@ impl RnrApp {
                 let hint = "Elige una canción para empezar";
                 text_in(&overlay, artist, hint, body(15.0), Color32::from_gray(190), Align::Min);
             }
+            // Con la barra de cristal, la canción va fija en ella.
+            Some(_) if bar_left.is_some() => {}
             Some(song) if alpha > 0.0 => {
                 let light = Palette::on_scene(self.shown);
                 let (bright, soft) =
                     (light.mark.gamma_multiply(alpha), light.ink.gamma_multiply(alpha));
+                if has_cover {
+                    let (style, angle) = (self.prefs.scene_cover, self.disc_angle);
+                    let key = song.art.clone();
+                    paint_scene_cover(&overlay, cover, key.as_deref(), style, &song.album, angle, alpha, &mut self.art, &light);
+                }
                 text_in(&overlay, title, &song.title, display(30.0), bright, Align::Min);
                 text_in(&overlay, artist, song.artist_label(), body(15.0), soft, Align::Min);
             }

@@ -214,7 +214,20 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut outfit = proportional.clone();
     outfit.insert(0, "outfit".to_owned());
     fonts.families.insert(FontFamily::Name("outfit".into()), outfit);
+    // Letra a mano para la cinta del casete: la de Windows, si está.
+    let mut hand = fonts.families[&FontFamily::Proportional].clone();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    if let Ok(bytes) = std::fs::read(std::path::Path::new(&windir).join("Fonts").join("Inkfree.ttf")) {
+        fonts.font_data.insert("hand".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        hand.insert(0, "hand".to_owned());
+    }
+    fonts.families.insert(FontFamily::Name("hand".into()), hand);
     ctx.set_fonts(fonts);
+}
+
+/// Letra a mano, para la cinta del casete.
+pub fn hand(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("hand".into()))
 }
 
 /// Colores de las barras deslizantes: riel visible y avance con el acento.

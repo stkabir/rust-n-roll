@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Las funciones de dibujo reciben rectángulos, paletas y estados sueltos:
+// agruparlos en structs solo para clippy no las haría más claras.
+#![allow(clippy::too_many_arguments)]
 
 mod app;
 mod art;
@@ -6,8 +9,10 @@ mod avatar;
 mod config;
 mod engine;
 mod eq;
+mod instance;
 mod library;
 mod lyrics;
+mod online;
 mod playlist;
 mod presets;
 mod queue;
@@ -15,6 +20,8 @@ mod scene_shuffle;
 mod smtc;
 mod song;
 mod spotify;
+mod tags;
+mod text;
 mod taskbar;
 mod themes;
 mod tray;
@@ -33,26 +40,37 @@ fn main() -> eframe::Result {
         .filter_module("rspotify_http", log::LevelFilter::Warn)
         .filter_module("ureq", log::LevelFilter::Info)
         .init();
-    // Que ningún panic muera en silencio: todo al log.
+    // Que ningún panic muera en silencio: al log, a `crash.log` (en la versión
+    // instalada no hay consola) y, si cierra la app, en un aviso.
     std::panic::set_hook(Box::new(|info| {
         log::error!("PANIC: {info}");
+        let path = crash_log(&info.to_string());
+        if std::thread::current().name() == Some("main") {
+            crash_dialog(&info.to_string(), path.as_deref());
+        }
     }));
+
+    let args = instance::Args::parse();
+    let primary = match instance::claim(&args) {
+        instance::Claim::Primary(primary) => primary,
+        instance::Claim::Forwarded => return Ok(()),
+    };
 
     update::cleanup();
     let cfg = config::Config::load();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Rust'n'Roll")
+        .with_title(text::APP_NAME)
         .with_inner_size([
             cfg.window.width.unwrap_or(1280.0).max(480.0),
             cfg.window.height.unwrap_or(760.0).max(480.0),
         ])
         .with_min_inner_size([480.0, 480.0])
-        // Siempre abre maximizada; el tamaño guardado es para restaurar.
-        .with_maximized(true)
+        // Como se cerró; el tamaño guardado es el de la ventana sin maximizar.
+        .with_maximized(cfg.window.maximized)
         .with_decorations(false)
         // Al abrir con Windows (`--tray`) la ventana empieza escondida.
-        .with_visible(!(cfg.tray && std::env::args().any(|arg| arg == "--tray")))
+        .with_visible(!(cfg.tray && args.tray))
         .with_taskbar(true);
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
@@ -73,11 +91,45 @@ fn main() -> eframe::Result {
     };
 
     let result = eframe::run_native(
-        "Rust'n'Roll",
+        text::APP_NAME,
         native_options,
-        Box::new(move |cc| Ok(Box::new(app::RnrApp::new(cc, cfg)))),
+        Box::new(move |cc| Ok(Box::new(app::RnrApp::new(cc, cfg, primary, args.files)))),
     );
     // Ya cerrada, para que la nueva no choque con los puertos de esta.
     update::relaunch();
     result
+}
+
+/// Agrega el panic a `crash.log`, con la pila. Devuelve dónde quedó.
+fn crash_log(message: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    let path = config::Config::dir().join("crash.log");
+    std::fs::create_dir_all(config::Config::dir()).ok()?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
+    let thread = std::thread::current();
+    let backtrace = std::backtrace::Backtrace::force_capture();
+    writeln!(
+        file,
+        "[{}] v{} hilo {:?}: {message}\n{backtrace}\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        env!("CARGO_PKG_VERSION"),
+        thread.name().unwrap_or("?"),
+    )
+    .ok()?;
+    Some(path)
+}
+
+/// Avisa que la app se cerró por un error, y dónde está el detalle.
+fn crash_dialog(message: &str, log: Option<&std::path::Path>) {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    use windows::core::HSTRING;
+    let detail = match log {
+        Some(path) => format!("El detalle quedó en:\n{}", path.display()),
+        None => "No se pudo guardar el detalle.".to_owned(),
+    };
+    let text = HSTRING::from(format!("Rust'n'Roll se cerró por un error inesperado.\n\n{message}\n\n{detail}"));
+    // SAFETY: cuadro modal sin ventana dueña; las cadenas viven hasta que vuelve.
+    unsafe {
+        MessageBoxW(None, &text, &HSTRING::from(text::APP_NAME), MB_OK | MB_ICONERROR);
+    }
 }
