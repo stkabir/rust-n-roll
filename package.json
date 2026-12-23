@@ -1,0 +1,9 @@
+{
+  "name": "rust-n-roll",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "release": "node scripts/release.mjs"
+  }
+}

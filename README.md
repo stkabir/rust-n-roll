@@ -69,9 +69,16 @@ Todo vive en `%APPDATA%\rust-n-roll\`:
 
 ## Publicar una versión
 
-1. Sube `version` en `Cargo.toml`.
-2. Compila con `cargo build --release`.
-3. Crea un release `vX.Y.Z` en GitHub y adjunta `target/release/rust-n-roll.exe`.
+1. Haz commit y push a `main` de tus cambios.
+2. Cambia `version` en `Cargo.toml`, el único lugar donde se escribe.
+3. Publica con las novedades:
+
+```sh
+pnpm release "Qué cambió en esta versión"
+```
+
+El comando actualiza `Cargo.lock`, compila, sube el commit de la versión, crea el release `vX.Y.Z` en GitHub y adjunta
+`rust-n-roll.exe`. Necesita Node, pnpm y GitHub CLI con sesión (`gh auth login`).
 
 GitHub calcula la suma SHA-256 de cada archivo adjunto, y el actualizador se
 niega a instalar un `.exe` que no coincida. Si algún día el release no trae esa

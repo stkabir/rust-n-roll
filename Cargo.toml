@@ -1,6 +1,6 @@
 [package]
 name = "rust-n-roll"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 description = "Reproductor de música estilo Windows Media Player con las visualizaciones de Veeet"
 license = "GPL-3.0-or-later"
