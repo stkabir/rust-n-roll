@@ -108,6 +108,20 @@ fn device_name(device: &rodio::cpal::Device) -> Option<String> {
     device.description().ok().map(|d| d.name().to_owned())
 }
 
+/// ¿Este aviso de cpal obliga a abrir la salida otra vez?
+///
+/// Si se sigue la predeterminada, `StreamInvalidated` suele avisar solo que
+/// cambió: Windows mueve el audio a la nueva. Reabrir en ese momento, mientras
+/// las salidas siguen cambiando, puede dejarlo en la equivocada.
+fn stops_output(kind: rodio::cpal::ErrorKind, follows_default: bool) -> bool {
+    use rodio::cpal::ErrorKind;
+    match kind {
+        ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => false,
+        ErrorKind::StreamInvalidated => !follows_default,
+        _ => true,
+    }
+}
+
 /// Salida de audio + cola de pistas + tap hacia el analizador.
 pub struct Engine {
     _sink: MixerDeviceSink,
@@ -130,12 +144,21 @@ impl Engine {
     /// está conectado.
     pub fn new(device: Option<&str>) -> anyhow::Result<Self> {
         let failed = Arc::new(AtomicBool::new(false));
-        let on_error = {
+        let on_error = |follows_default: bool| {
             let failed = failed.clone();
             move |err: rodio::cpal::Error| {
-                log::error!("Falló la salida de audio: {err}");
-                failed.store(true, Ordering::Relaxed);
+                if stops_output(err.kind(), follows_default) {
+                    log::error!("Falló la salida de audio: {err}");
+                    failed.store(true, Ordering::Relaxed);
+                } else {
+                    log::warn!("Aviso de la salida de audio: {err}");
+                }
             }
+        };
+        let open = |output: rodio::cpal::Device, follows_default: bool| {
+            DeviceSinkBuilder::from_device(output).and_then(|builder| {
+                builder.with_error_callback(on_error(follows_default)).open_sink_or_fallback()
+            })
         };
         let chosen = device.and_then(|name| {
             let found = find_output(name);
@@ -144,25 +167,37 @@ impl Engine {
             }
             found
         });
+        let follows_default = chosen.is_none();
         let chosen = chosen.or_else(|| {
             use rodio::cpal::traits::HostTrait;
             rodio::cpal::default_host().default_output_device()
         });
-        let opened = chosen.clone().map(|output| {
-            DeviceSinkBuilder::from_device(output)
-                .and_then(|builder| builder.with_error_callback(on_error).open_sink_or_fallback())
+        let opened = chosen.map(|output| {
+            let name = device_name(&output).unwrap_or_default();
+            open(output, follows_default).map(|sink| (sink, name))
         });
         let (sink, device) = match opened {
-            Some(Ok(sink)) => (sink, chosen.as_ref().and_then(device_name).unwrap_or_default()),
-            // Prueba otros dispositivos y formatos, aunque sin aviso de fallas.
-            _ => (DeviceSinkBuilder::open_default_sink()?, String::new()),
+            Some(Ok(opened)) => opened,
+            failure => {
+                if let Some(Err(err)) = failure {
+                    log::warn!("No se pudo abrir la salida: {err}; se prueban las demás");
+                }
+                use rodio::cpal::traits::HostTrait;
+                rodio::cpal::default_host()
+                    .output_devices()?
+                    .find_map(|output| {
+                        let name = device_name(&output).unwrap_or_default();
+                        open(output, false).ok().map(|sink| (sink, name))
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("ninguna salida de audio se pudo abrir"))?
+            }
         };
         let format = Format {
             rate: sink.config().sample_rate().get(),
             channels: sink.config().channel_count().get() as usize,
         };
         let player = Player::connect_new(sink.mixer());
-        log::info!("Dispositivo: {} Hz · {} canales · f32", format.rate, format.channels);
+        log::info!("Dispositivo: \"{device}\" · {} Hz · {} canales · f32", format.rate, format.channels);
         Ok(Self {
             _sink: sink,
             failed,
@@ -694,6 +729,17 @@ mod tests {
         let track = Track::open(&path, OUTPUT).unwrap();
         std::fs::remove_file(path).unwrap();
         track
+    }
+
+    #[test]
+    fn only_real_failures_reopen_the_output() {
+        use rodio::cpal::ErrorKind;
+        assert!(!stops_output(ErrorKind::StreamInvalidated, true));
+        assert!(stops_output(ErrorKind::StreamInvalidated, false));
+        for follows_default in [true, false] {
+            assert!(stops_output(ErrorKind::DeviceNotAvailable, follows_default));
+            assert!(!stops_output(ErrorKind::Xrun, follows_default));
+        }
     }
 
     /// Una fuente de 44.1 kHz debe seguir viva en un dispositivo de 48 kHz.

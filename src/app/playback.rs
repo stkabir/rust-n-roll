@@ -125,6 +125,14 @@ impl RnrApp {
     /// Si la salida falló (se desconectó el dispositivo), abre otra y avisa.
     /// Sin ninguna, reintenta de vez en cuando por si se conecta una.
     pub(super) fn watch_output(&mut self) {
+        if let Some(engine) = &self.engine {
+            let running = !engine.is_paused() && !engine.ended();
+            if stalled(&mut self.output_moved, engine.position(), running, Instant::now()) {
+                log::warn!("La salida \"{}\" dejó de avanzar; se abre otra vez", engine.device());
+                self.reopen_engine();
+                return;
+            }
+        }
         match &self.engine {
             Some(engine) if engine.failed() && self.engine_opened.elapsed() >= OUTPUT_RETRY => {
                 let lost = engine.device().to_owned();
@@ -781,5 +789,38 @@ impl RnrApp {
                 Update::Notice(text) => self.notify(text),
             }
         }
+    }
+}
+
+/// ¿Lleva `OUTPUT_STALL` sin avanzar? Al avisar, la cuenta empieza de nuevo.
+fn stalled(moved: &mut (Duration, Instant), position: Duration, running: bool, now: Instant) -> bool {
+    if !running || moved.0 != position {
+        *moved = (position, now);
+        return false;
+    }
+    let stalled = now.duration_since(moved.1) >= OUTPUT_STALL;
+    if stalled {
+        moved.1 = now;
+    }
+    stalled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_an_output_that_stopped_moving() {
+        let start = Instant::now();
+        let at = Duration::from_secs(10);
+        let mut moved = (at, start);
+        assert!(!stalled(&mut moved, at, true, start + OUTPUT_STALL / 2));
+        assert!(stalled(&mut moved, at, true, start + OUTPUT_STALL));
+        // Espera otra vez antes de volver a intentarlo.
+        assert!(!stalled(&mut moved, at, true, start + OUTPUT_STALL * 3 / 2));
+        // Si avanza o está en pausa, no hay falla.
+        assert!(!stalled(&mut moved, at * 2, true, start + OUTPUT_STALL * 3));
+        assert!(!stalled(&mut moved, at * 2, false, start + OUTPUT_STALL * 9));
+        assert!(!stalled(&mut moved, at * 2, true, start + OUTPUT_STALL * 9));
     }
 }

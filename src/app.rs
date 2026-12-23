@@ -67,6 +67,8 @@ const SCENES_SAVE_WAIT: Duration = Duration::from_millis(1500);
 const OUTPUTS_REREAD: Duration = Duration::from_secs(3);
 /// Espera mínima entre intentos de abrir la salida de audio.
 const OUTPUT_RETRY: Duration = Duration::from_secs(2);
+/// Tiempo sin avanzar, con música sonando, para dar por detenida la salida.
+const OUTPUT_STALL: Duration = Duration::from_secs(5);
 /// Lo que cambian ↑ y ↓ el volumen.
 const VOLUME_STEP: f32 = 0.05;
 /// Espera desde el primer cambio de ajustes hasta escribir la config.
@@ -375,6 +377,8 @@ pub struct RnrApp {
     audio_outputs: (Option<Instant>, Vec<String>),
     /// Último intento de abrir la salida de audio.
     engine_opened: Instant,
+    /// Última posición de la salida y cuándo cambió.
+    output_moved: (Duration, Instant),
 }
 
 impl RnrApp {
@@ -586,6 +590,7 @@ impl RnrApp {
             sleep_at: None,
             audio_outputs: (None, Vec::new()),
             engine_opened: Instant::now(),
+            output_moved: (Duration::ZERO, Instant::now()),
         };
         if config.damaged {
             app.notify(
