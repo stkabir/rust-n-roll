@@ -1,10 +1,11 @@
 //! Una sola ventana abierta. Abrir otra vez la app (o un archivo con ella
 //! desde el Explorador) le pasa los archivos a la que ya está abierta.
 //!
-//! La primera instancia toma un mutex con nombre y escucha en `127.0.0.1`, en
-//! un puerto que elige el sistema. Lo anota, con una clave al azar, en
-//! `instance.txt`. Las siguientes ven el mutex tomado, leen el archivo, mandan
-//! la clave y las rutas, y se cierran.
+//! La primera instancia toma un candado (un mutex con nombre en Windows, un
+//! archivo en Mac y Linux) y escucha en `127.0.0.1`, en un puerto que elige el
+//! sistema. Lo anota, con una clave al azar, en `instance.txt`. Las siguientes
+//! ven el candado tomado, leen el archivo, mandan la clave y las rutas, y se
+//! cierran.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -63,14 +64,14 @@ pub enum Claim {
 
 /// Decide si esta instancia sigue o le pasa todo a la que ya está abierta.
 pub fn claim(args: &Args) -> Claim {
-    let Some(mutex) = InstanceMutex::open() else {
+    let Some(lock) = InstanceLock::open() else {
         return Claim::Primary(Primary { listener: listen() });
     };
     // La otra puede estar arrancando, o cerrándose tras una actualización:
     // reintentar un rato.
     let until = Instant::now() + FORWARD_WAIT;
     loop {
-        if mutex.try_take() {
+        if lock.try_take() {
             return Claim::Primary(Primary { listener: listen() });
         }
         match forward(args) {
@@ -118,9 +119,11 @@ impl Primary {
 
 /// Mutex con nombre que tiene la instancia abierta. Lo toma el hilo principal
 /// y no lo suelta: Windows lo libera cuando el proceso termina.
-struct InstanceMutex(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+struct InstanceLock(windows::Win32::Foundation::HANDLE);
 
-impl InstanceMutex {
+#[cfg(windows)]
+impl InstanceLock {
     /// `None` si no se pudo crear: entonces esta instancia sigue sola.
     fn open() -> Option<Self> {
         use windows::Win32::System::Threading::CreateMutexW;
@@ -149,6 +152,34 @@ impl InstanceMutex {
         // SAFETY: el handle es válido; esperar 0 ms no bloquea.
         let result = unsafe { WaitForSingleObject(self.0, 0) };
         result == WAIT_OBJECT_0 || result == WAIT_ABANDONED
+    }
+}
+
+/// Archivo bloqueado por la instancia abierta. No se cierra: el sistema suelta
+/// el candado cuando el proceso termina, aunque sea de golpe.
+#[cfg(not(windows))]
+struct InstanceLock(&'static std::fs::File);
+
+#[cfg(not(windows))]
+impl InstanceLock {
+    /// `None` si no se pudo crear: entonces esta instancia sigue sola.
+    fn open() -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = instance_file().with_extension("lock");
+        std::fs::create_dir_all(Config::dir())
+            // Ahí quedan la clave de `instance.txt` y la sesión de Spotify.
+            .and_then(|()| {
+                std::fs::set_permissions(Config::dir(), std::fs::Permissions::from_mode(0o700))
+            })
+            .and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(&path))
+            .map(|file| Self(Box::leak(Box::new(file))))
+            .inspect_err(|err| log::warn!("No se pudo abrir {}: {err}", path.display()))
+            .ok()
+    }
+
+    /// Lo toma si nadie lo tiene.
+    fn try_take(&self) -> bool {
+        self.0.try_lock().is_ok()
     }
 }
 
@@ -233,9 +264,14 @@ mod tests {
 
     #[test]
     fn relative_paths_become_absolute() {
-        let cwd = Path::new("C:\\Musica");
-        assert_eq!(absolute(cwd, Path::new("a.mp3")), PathBuf::from("C:\\Musica\\a.mp3"));
-        assert_eq!(absolute(cwd, Path::new("D:\\b.flac")), PathBuf::from("D:\\b.flac"));
+        let (cwd, relative, other) = if cfg!(windows) {
+            ("C:\\Musica", "C:\\Musica\\a.mp3", "D:\\b.flac")
+        } else {
+            ("/musica", "/musica/a.mp3", "/otra/b.flac")
+        };
+        let cwd = Path::new(cwd);
+        assert_eq!(absolute(cwd, Path::new("a.mp3")), PathBuf::from(relative));
+        assert_eq!(absolute(cwd, Path::new(other)), PathBuf::from(other));
     }
 
     #[test]

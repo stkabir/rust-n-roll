@@ -88,21 +88,41 @@ impl RnrApp {
         {
             return Some(path);
         }
-        let names = ["Veeet-x64.exe", "veeet.exe"];
+        let names: &[&str] = if cfg!(windows) {
+            &["Veeet-x64.exe", "veeet.exe"]
+        } else if cfg!(target_os = "macos") {
+            &["Veeet.app"]
+        } else {
+            &["veeet", "Veeet-linux.AppImage"]
+        };
+        // En Mac las apps no están en el PATH sino en estas carpetas.
+        let applications = cfg!(target_os = "macos")
+            .then(|| {
+                let home = std::env::var_os("HOME").map(|home| Path::new(&home).join("Applications"));
+                std::iter::once(PathBuf::from("/Applications")).chain(home)
+            })
+            .into_iter()
+            .flatten();
         let here = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
         let path_dirs = std::env::var_os("PATH")
             .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
             .unwrap_or_default();
         let found = here
             .into_iter()
+            .chain(applications)
             .chain(path_dirs)
-            .flat_map(|dir| names.map(|name| dir.join(name)))
+            .flat_map(|dir| names.iter().map(move |name| veeet_binary(dir.join(name))))
             .find(|path| path.is_file())
             .or_else(|| {
-                rfd::FileDialog::new()
-                    .set_title("¿Dónde está Veeet?")
-                    .add_filter("Veeet", &["exe"])
-                    .pick_file()
+                let dialog = rfd::FileDialog::new().set_title("¿Dónde está Veeet?");
+                let dialog = if cfg!(windows) {
+                    dialog.add_filter("Veeet", &["exe"])
+                } else if cfg!(target_os = "macos") {
+                    dialog.set_directory("/Applications").add_filter("Veeet", &["app"])
+                } else {
+                    dialog
+                };
+                dialog.pick_file().map(veeet_binary)
             })?;
         self.prefs.veeet_exe = Some(found.to_string_lossy().into_owned());
         self.save_config();
@@ -116,11 +136,10 @@ impl RnrApp {
         self.save_config();
     }
 
-    /// Abre la carpeta de escenas en el Explorador, creándola si no existe.
+    /// Abre la carpeta de escenas, creándola si no existe.
     pub(crate) fn open_presets_root(&mut self) {
         let root = self.presets_root();
-        let opened = std::fs::create_dir_all(&root)
-            .and_then(|()| std::process::Command::new("explorer").arg(&root).spawn().map(drop));
+        let opened = std::fs::create_dir_all(&root).and_then(|()| crate::system::open(&root));
         if let Err(err) = opened {
             self.notify(format!("No se pudo abrir {}: {err}", root.display()));
         }
@@ -188,5 +207,14 @@ impl RnrApp {
                 maximized: self.window_maximized,
             },
         }
+    }
+}
+
+/// El ejecutable de una `.app` de Mac, o la misma ruta si es un archivo.
+fn veeet_binary(path: PathBuf) -> PathBuf {
+    if path.extension().is_some_and(|ext| ext == "app") {
+        path.join("Contents/MacOS/veeet")
+    } else {
+        path
     }
 }

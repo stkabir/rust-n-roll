@@ -36,6 +36,7 @@ pub fn parse_file(path: &Path) -> Option<PresetEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use veeet::viz::{SceneGroup, VisualPreset};
 
     #[test]
     fn retired_scenes_stay_out_and_saved_settings_are_kept() {
@@ -53,10 +54,27 @@ mod tests {
         write("sphere_bubble", "Esfera");
 
         let scenes = scan(&root);
-        assert_eq!(scenes.len(), 21);
-        assert!(!scenes.iter().any(|s| s.name == "Huracán" || s.name == "Espiral"));
-        let sphere = scenes.iter().find(|s| s.name == "Esfera burbuja").unwrap();
+        assert_eq!(scenes.len(), VisualPreset::all().len());
+        let retired = ["builtin-hurricane", "builtin-spiral"];
+        assert!(!scenes.iter().any(|s| retired.contains(&s.id.as_str())));
+        let sphere = scenes.iter().find(|s| s.name == "Burbuja").unwrap();
         assert_eq!(sphere.cfg.exposure, 2.5);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exported_scenes_keep_the_group_of_their_engine() {
+        let file = std::env::temp_dir().join(format!("rnr-group-{}.veeet.toml", std::process::id()));
+        let shared = Preset {
+            id: "mi-galaxia".into(),
+            name: "Mi galaxia".into(),
+            params: VisualCfg::defaults_for(VisualPreset::Galaxy),
+            ..Preset::default()
+        };
+        // El mismo texto que escribe «Exportar…» en Veeet.
+        std::fs::write(&file, veeet::viz::preset::preset_to_string(&shared).unwrap()).unwrap();
+        let scene = parse_file(&file).unwrap();
+        assert_eq!(scene.cfg.preset.group(), SceneGroup::Sky);
+        let _ = std::fs::remove_file(&file);
     }
 }

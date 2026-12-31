@@ -1,0 +1,227 @@
+# Compila los instaladores de Mac y Linux, los prueba y los deja como archivos descargables en
+# la ejecución. Con una etiqueta beta-1.2.3 (la versión de Cargo.toml) también crea un
+# prerelease, que no reemplaza a la versión de Windows ni aparece como la más reciente: el
+# actualizador de Windows no lo ve.
+name: Beta Mac y Linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [mac-linux]
+    tags: ["beta-[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-mac-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Compilar (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, name: mac }
+          - { os: ubuntu-24.04, name: linux }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # La biblioteca de audio usa funciones que existen desde esta versión.
+      MACOSX_DEPLOYMENT_TARGET: "14.6"
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust-n-roll
+    steps:
+      # El proyecto depende de Veeet por ruta (`../veeet`): se baja al lado.
+      - uses: actions/checkout@v7
+        with:
+          path: rust-n-roll
+
+      # La misma rama o etiqueta de Veeet; si no existe, la rama de pruebas y luego main.
+      - name: Elegir la versión de Veeet
+        id: veeet
+        run: |
+          for ref in "refs/heads/$GITHUB_REF_NAME" "refs/tags/$GITHUB_REF_NAME" refs/heads/mac-linux refs/heads/main; do
+            if git ls-remote --exit-code https://github.com/stkabir/veeet "$ref" >/dev/null; then
+              echo "Veeet: $ref"
+              echo "ref=$ref" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No se pudo consultar el repositorio de Veeet" >&2
+          exit 1
+
+      - uses: actions/checkout@v7
+        with:
+          repository: stkabir/veeet
+          ref: ${{ steps.veeet.outputs.ref }}
+          path: veeet
+
+      - name: Verificar que la etiqueta coincide con Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "beta-$version" != "$GITHUB_REF_NAME" ]; then
+            echo "La etiqueta $GITHUB_REF_NAME no coincide con Cargo.toml (beta-$version)" >&2
+            exit 1
+          fi
+
+      - name: Instalar bibliotecas de Linux
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.name == 'mac' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-unknown-linux-gnu' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-n-roll
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Compilar para Mac
+        if: matrix.name == 'mac'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Empaquetar para Mac
+        if: matrix.name == 'mac'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/package-mac.sh rust-n-roll "Rust'n'Roll" dist/rust-n-roll-mac.dmg
+
+      - name: Abrir la app de Mac
+        if: matrix.name == 'mac'
+        run: bash scripts/smoke-mac.sh dist/rust-n-roll-mac.dmg captura-mac.png
+
+      - name: Compilar y empaquetar para Linux
+        if: matrix.name == 'linux'
+        run: |
+          cargo build --release --locked
+          cargo install cargo-deb --version 3.8.0 --locked
+          bash scripts/package-linux.sh rust-n-roll dist/rust-n-roll-linux
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: instaladores-${{ matrix.name }}
+          path: rust-n-roll/dist/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.name == 'mac'
+        with:
+          name: captura-mac
+          path: rust-n-roll/captura-mac.png
+          if-no-files-found: ignore
+
+      # macOS no pasa los archivos en la línea de comandos: se revisa que lleguen, con la app
+      # cerrada y con la app abierta.
+      - name: Abrir una canción desde el Finder
+        if: matrix.name == 'mac'
+        run: |
+          song="$RUNNER_TEMP/tono.wav"
+          python3 -c "import sys, wave; w = wave.open(sys.argv[1], 'wb'); w.setparams((1, 2, 44100, 0, 'NONE', '')); w.writeframes(bytes(88200)); w.close()" "$song"
+          app="/Applications/Rust'n'Roll.app"
+          log="$RUNNER_TEMP/finder.log"
+          open --stderr "$log" -a "$app" "$song"
+          sleep 20
+          open -a "$app" "$song"
+          sleep 5
+          cat "$log"
+          pkill -f "$app/Contents/MacOS/rust-n-roll"
+          [ "$(grep -c 'El Finder pidió abrir 1 archivo' "$log")" -eq 2 ]
+
+  # En un equipo limpio, sin las bibliotecas de desarrollo: así se nota si falta alguna
+  # dependencia.
+  open-linux:
+    name: Abrir en Linux (${{ matrix.package }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [deb, AppImage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: instaladores-linux
+          path: dist
+
+      - name: Instalar la pantalla virtual
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool imagemagick dbus-x11 mesa-vulkan-drivers
+
+      - name: Abrir el .deb instalado
+        if: matrix.package == 'deb'
+        run: |
+          sudo apt-get install -y ./dist/rust-n-roll-linux.deb
+          bash scripts/smoke-linux.sh captura.png "Rust'n'Roll" rust-n-roll
+
+      # Lo que el .deb declara y un escritorio común ya trae.
+      - name: Abrir el AppImage
+        if: matrix.package == 'AppImage'
+        run: |
+          sudo apt-get install -y libasound2t64 libegl1 libgl1 libvulkan1 libxkbcommon-x11-0 \
+            libx11-xcb1 libxcursor1 libxi6 libxrandr2
+          chmod +x dist/rust-n-roll-linux.AppImage
+          bash scripts/smoke-linux.sh captura.png "Rust'n'Roll" dist/rust-n-roll-linux.AppImage
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: captura-linux-${{ matrix.package }}
+          path: captura.png
+          if-no-files-found: ignore
+
+  release:
+    name: Publicar beta
+    if: github.ref_type == 'tag'
+    needs: [build, open-linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: instaladores-*
+          merge-multiple: true
+          path: dist
+
+      - name: Crear el prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'NOTES'
+          Versión de prueba para Mac (macOS 14.6 o posterior) y Linux (Ubuntu 24.04, Debian 13 o posterior, de 64 bits).
+
+          **Mac:** arrastra Rust'n'Roll a Aplicaciones. La primera vez, macOS lo bloquea porque aún no está firmado por Apple: ábrelo, cierra el aviso y ve a Ajustes del Sistema, Privacidad y seguridad, "Abrir de todos modos".
+
+          **Linux:** instala el .deb con `sudo apt install ./rust-n-roll-linux.deb`, o da permiso de ejecución al AppImage y ábrelo. En Wayland no funcionan los atajos globales.
+
+          No se actualiza solo: las versiones nuevas se publican aquí.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease --latest=false \
+            --title "Rust'n'Roll ${GITHUB_REF_NAME#beta-} beta para Mac y Linux" --notes-file notes.md

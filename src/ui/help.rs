@@ -7,6 +7,8 @@ use super::widgets::menu_line;
 use crate::app::RnrApp;
 use crate::text;
 
+const MAC: bool = cfg!(target_os = "macos");
+
 /// Atajos por grupo: tecla y lo que hace. Es la referencia de `handle_keys`.
 pub const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
     (
@@ -33,9 +35,9 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 3] = [
     (
         text::LIBRARY,
         &[
-            ("Ctrl+F", "Buscar"),
-            ("Ctrl+O", "Abrir archivos"),
-            ("Ctrl+,", text::SETTINGS),
+            (if MAC { "Cmd+F" } else { "Ctrl+F" }, "Buscar"),
+            (if MAC { "Cmd+O" } else { "Ctrl+O" }, "Abrir archivos"),
+            (if MAC { "Cmd+," } else { "Ctrl+," }, text::SETTINGS),
             ("F5", "Volver a leer las carpetas"),
         ],
     ),

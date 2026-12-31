@@ -13,8 +13,16 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 
 const LATEST_API: &str = "https://api.github.com/repos/stkabir/rust-n-roll/releases/latest";
-/// Página del último release, para bajarlo a mano si algo falla.
-pub const RELEASES_URL: &str = "https://github.com/stkabir/rust-n-roll/releases/latest";
+/// La app solo se reemplaza a sí misma en Windows. En Mac y Linux cada quien
+/// baja el instalador nuevo de [`RELEASES_URL`].
+pub const SELF_UPDATES: bool = cfg!(windows);
+/// Página para bajar una versión a mano. Las de Mac y Linux son de prueba, y
+/// GitHub no las muestra como la última.
+pub const RELEASES_URL: &str = if SELF_UPDATES {
+    "https://github.com/stkabir/rust-n-roll/releases/latest"
+} else {
+    "https://github.com/stkabir/rust-n-roll/releases"
+};
 /// Nombre del ejecutable adjunto a cada release.
 const ASSET: &str = "rust-n-roll.exe";
 /// Suma SHA-256 publicada junto al `.exe`, si GitHub no trae `digest`.
@@ -190,7 +198,9 @@ fn install(bytes: &[u8]) -> anyhow::Result<()> {
 
 /// Borra lo que dejó la actualización anterior.
 pub fn cleanup() {
-    if let Ok((new, old, _)) = paths() {
+    if SELF_UPDATES
+        && let Ok((new, old, _)) = paths()
+    {
         let _ = fs::remove_file(old);
         let _ = fs::remove_file(new);
     }

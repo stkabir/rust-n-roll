@@ -11,18 +11,12 @@ impl RnrApp {
         {
             self.publish_song(Some(&bytes));
         }
-        let playing = self.is_playing();
         let mut commands: Vec<SmtcCommand> = self
             .smtc
             .as_ref()
             .map(|(_, rx)| rx.try_iter().collect())
             .unwrap_or_default();
-        if let Some(taskbar) = &mut self.taskbar {
-            commands.extend(taskbar.poll());
-            let area = self.scene_rect * ppp;
-            let area = [area.left(), area.top(), area.right(), area.bottom()];
-            taskbar.update(playing, area.map(|side| side.round() as i32));
-        }
+        commands.extend(self.poll_taskbar(ppp));
         for command in commands {
             match command {
                 SmtcCommand::Toggle => self.toggle_play(),
@@ -45,6 +39,25 @@ impl RnrApp {
                 Duration::from_secs_f32(self.position_secs()),
             );
         }
+    }
+
+    /// Pone al día la miniatura de la barra de tareas y devuelve lo que pidió.
+    #[cfg(windows)]
+    fn poll_taskbar(&mut self, ppp: f32) -> Vec<SmtcCommand> {
+        let playing = self.is_playing();
+        let Some(taskbar) = &mut self.taskbar else {
+            return Vec::new();
+        };
+        let area = self.scene_rect * ppp;
+        let area = [area.left(), area.top(), area.right(), area.bottom()];
+        let commands = taskbar.poll();
+        taskbar.update(playing, area.map(|side| side.round() as i32));
+        commands
+    }
+
+    #[cfg(not(windows))]
+    fn poll_taskbar(&mut self, _ppp: f32) -> Vec<SmtcCommand> {
+        Vec::new()
     }
 
     /// Publica en SMTC la canción actual.
@@ -130,7 +143,8 @@ impl RnrApp {
     pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         let pressed = |key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.any());
-        let ctrl = |key| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, key));
+        let modifier = if cfg!(target_os = "macos") { Modifiers::COMMAND } else { Modifiers::CTRL };
+        let ctrl = |key| ctx.input_mut(|i| i.consume_key(modifier, key));
 
         // Estos aplican siempre.
         if pressed(Key::F11) {

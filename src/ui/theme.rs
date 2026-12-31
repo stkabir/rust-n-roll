@@ -162,6 +162,7 @@ impl Palette {
 
 /// Esquinas redondeadas y borde de la ventana, con los colores de la app
 /// (Windows 11).
+#[cfg(windows)]
 pub fn frame_window(hwnd: isize, p: &Palette) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
@@ -183,6 +184,9 @@ pub fn frame_window(hwnd: isize, p: &Palette) {
     }
 }
 
+#[cfg(not(windows))]
+pub fn frame_window(_window: isize, _p: &Palette) {}
+
 /// Outfit: títulos de vista y de canción.
 pub fn display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("outfit".into()))
@@ -199,13 +203,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert(
         "outfit".to_owned(),
         Arc::new(egui::FontData::from_static(include_bytes!(
-            "../../../music-player/assets/fonts/Outfit-Bold.ttf"
+            "../../../veeet/assets/fonts/Outfit-Bold.ttf"
         ))),
     );
     fonts.font_data.insert(
         "instrument".to_owned(),
         Arc::new(egui::FontData::from_static(include_bytes!(
-            "../../../music-player/assets/fonts/InstrumentSans-Regular.ttf"
+            "../../../veeet/assets/fonts/InstrumentSans-Regular.ttf"
         ))),
     );
     // Outfit cae en las mismas fuentes de respaldo, para títulos con símbolos.

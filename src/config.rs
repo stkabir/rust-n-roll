@@ -1,4 +1,5 @@
-//! Configuración persistente de Rust'n'Roll en `%APPDATA%\rust-n-roll\config.toml`.
+//! Configuración persistente de Rust'n'Roll: `rust-n-roll/config.toml` dentro de
+//! [`data_dir`] (`%APPDATA%` en Windows).
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -40,8 +41,13 @@ pub fn presets_root_opt(override_root: Option<&String>) -> PathBuf {
 }
 
 /// `%APPDATA%`, o el perfil del usuario, o la carpeta temporal si no hay
-/// ninguno: nunca falla, aunque el entorno venga vacío.
+/// ninguno: nunca falla, aunque el entorno venga vacío. En Mac y Linux, la
+/// misma carpeta base que usa Veeet.
 pub fn data_dir() -> PathBuf {
+    if !cfg!(windows) {
+        let base = veeet::viz::preset::data_dir().parent().map(Path::to_path_buf);
+        return base.filter(|base| base.is_absolute()).unwrap_or_else(std::env::temp_dir);
+    }
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)

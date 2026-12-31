@@ -150,6 +150,9 @@ impl BarTool {
     }
 }
 
+const DEFAULT_OUTPUT: &str =
+    if cfg!(windows) { "Predeterminada de Windows" } else { "Predeterminada del sistema" };
+
 impl RnrApp {
     fn strip_keys(&self, strip: Strip) -> &Vec<String> {
         match strip {
@@ -599,7 +602,7 @@ impl RnrApp {
         menu_heading(ui, "Salida de audio", p);
         let chosen = self.prefs.output_device.clone();
         let mut pick = None;
-        if menu_item(ui, "Predeterminada de Windows", chosen.is_none(), p) && chosen.is_some() {
+        if menu_item(ui, DEFAULT_OUTPUT, chosen.is_none(), p) && chosen.is_some() {
             pick = Some(None);
         }
         for name in self.audio_outputs().to_vec() {

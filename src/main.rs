@@ -9,6 +9,8 @@ mod avatar;
 mod config;
 mod engine;
 mod eq;
+#[cfg(target_os = "macos")]
+mod finder;
 mod instance;
 mod library;
 mod lyrics;
@@ -20,8 +22,10 @@ mod scene_shuffle;
 mod smtc;
 mod song;
 mod spotify;
+mod system;
 mod tags;
 mod text;
+#[cfg(windows)]
 mod taskbar;
 mod themes;
 mod tray;
@@ -57,6 +61,9 @@ fn main() -> eframe::Result {
     };
 
     update::cleanup();
+    // Antes de abrir: el archivo con el que se abrió la app llega muy pronto.
+    #[cfg(target_os = "macos")]
+    finder::install();
     let cfg = config::Config::load();
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -75,6 +82,11 @@ fn main() -> eframe::Result {
     match eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/app-icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
         Err(err) => log::warn!("Icono de la ventana: {err}"),
+    }
+    // El nombre del `.desktop`: así el escritorio reconoce la ventana.
+    #[cfg(target_os = "linux")]
+    {
+        viewport = viewport.with_app_id("rust-n-roll");
     }
     if let (Some(x), Some(y)) = (cfg.window.x, cfg.window.y) {
         viewport = viewport.with_position([x, y]);
@@ -121,15 +133,24 @@ fn crash_log(message: &str) -> Option<std::path::PathBuf> {
 
 /// Avisa que la app se cerró por un error, y dónde está el detalle.
 fn crash_dialog(message: &str, log: Option<&std::path::Path>) {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    use windows::core::HSTRING;
     let detail = match log {
         Some(path) => format!("El detalle quedó en:\n{}", path.display()),
         None => "No se pudo guardar el detalle.".to_owned(),
     };
-    let text = HSTRING::from(format!("Rust'n'Roll se cerró por un error inesperado.\n\n{message}\n\n{detail}"));
-    // SAFETY: cuadro modal sin ventana dueña; las cadenas viven hasta que vuelve.
-    unsafe {
-        MessageBoxW(None, &text, &HSTRING::from(text::APP_NAME), MB_OK | MB_ICONERROR);
+    let text = format!("Rust'n'Roll se cerró por un error inesperado.\n\n{message}\n\n{detail}");
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        use windows::core::HSTRING;
+        // SAFETY: cuadro modal sin ventana dueña; las cadenas viven hasta que vuelve.
+        unsafe {
+            MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(text::APP_NAME), MB_OK | MB_ICONERROR);
+        }
     }
+    #[cfg(not(windows))]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(text::APP_NAME)
+        .set_description(text)
+        .show();
 }

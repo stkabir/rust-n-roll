@@ -10,8 +10,10 @@ use super::transport::{BarTool, Strip};
 use crate::app::{Page, RnrApp, Tab};
 use crate::config::{BarStyle, CoverStyle};
 use crate::scene_shuffle;
-use crate::update::{Status, RELEASES_URL};
+use crate::system;
+use crate::update::{Status, RELEASES_URL, SELF_UPDATES};
 use crate::text;
+use veeet::viz::SceneGroup;
 
 const AUTHOR: &str = "Stay True";
 const URL: &str = "https://staytruemx.com";
@@ -100,7 +102,7 @@ impl RnrApp {
                 }
                 SettingsTab::System => {
                     pair(ui, two, |ui, column| match column {
-                        0 => card(ui, "Windows", p, |ui| self.draw_system_settings(ui, p)),
+                        0 => card(ui, system::NAME, p, |ui| self.draw_system_settings(ui, p)),
                         _ => card(ui, "Actualizaciones", p, |ui| self.draw_updates(ui, p)),
                     });
                 }
@@ -305,6 +307,12 @@ impl RnrApp {
     fn draw_updates(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let version = concat!("Versión ", env!("CARGO_PKG_VERSION"));
+        if !SELF_UPDATES {
+            if form::button_row(ui, version, "Las versiones nuevas se publican en GitHub.", "Ver versiones", p) {
+                let _ = webbrowser::open(RELEASES_URL);
+            }
+            return;
+        }
         let busy = matches!(self.update_status, Status::Checking | Status::Downloading(_));
         let (hint, action) = match self.update_status.clone() {
             Status::Idle => ("Se buscan versiones nuevas al abrir la app.".to_owned(), "Buscar"),
@@ -330,23 +338,34 @@ impl RnrApp {
         }
     }
 
-    /// Bandeja, atajos globales e inicio con Windows.
+    /// Bandeja, atajos globales e inicio de sesión.
     fn draw_system_settings(&mut self, ui: &mut Ui, p: &Palette) {
         let ctx = ui.ctx().clone();
         let mut tray = self.tray.is_some();
-        let hint = "Sigue sonando y aparece como dispositivo de Spotify.";
+        let hint = if cfg!(target_os = "linux") {
+            "Sigue sonando. Si no ves el icono, abre la app otra vez para volver a la ventana."
+        } else {
+            "Sigue sonando y aparece como dispositivo de Spotify."
+        };
         if form::switch_row(ui, "Seguir en la bandeja al cerrar", hint, &mut tray, p) {
             self.set_tray(&ctx, tray);
         }
         form::rule(ui, p);
         let mut hotkeys = self.hotkeys.is_some();
-        if form::switch_row(ui, "Atajos globales", "Ctrl+Alt+Espacio, → y ←, aun con otra ventana.", &mut hotkeys, p) {
+        let hint = if cfg!(target_os = "macos") {
+            "Ctrl+Opción+Espacio, → y ←, aun con otra ventana."
+        } else if cfg!(target_os = "linux") {
+            "Ctrl+Alt+Espacio, → y ←, aun con otra ventana. En Wayland no funcionan."
+        } else {
+            "Ctrl+Alt+Espacio, → y ←, aun con otra ventana."
+        };
+        if form::switch_row(ui, "Atajos globales", hint, &mut hotkeys, p) {
             self.set_hotkeys(&ctx, hotkeys);
         }
         form::rule(ui, p);
         let mut autostart = self.prefs.autostart;
         let hint = "Empieza en la bandeja; necesita la bandeja activa.";
-        if form::switch_row(ui, "Abrir al iniciar sesión en Windows", hint, &mut autostart, p) {
+        if form::switch_row(ui, &format!("Abrir al iniciar sesión en {}", system::NAME), hint, &mut autostart, p) {
             self.set_autostart(autostart);
         }
     }
@@ -434,48 +453,41 @@ impl RnrApp {
         form::rule(ui, p);
         let hint = "Marca «tiempo propio» para que una escena dure distinto.";
         form::choice_row(ui, "Escenas", hint, &[(true, "Todas"), (false, "Elegir")], &mut cfg.all, p);
-        let mut group = None;
-        for entry in &self.presets {
-            let this_group = super::scene_group(entry.cfg.preset);
-            if this_group != group {
-                group = this_group;
-                if let Some(label) = group {
-                    ui.add_space(6.0);
-                    ui.colored_label(p.mark, label);
-                }
-            }
-            let name = if group.is_some() { super::short_name(&entry.name) } else { entry.name.clone() };
-            ui.horizontal(|ui| {
-                if group.is_some() {
+        for group in SceneGroup::all() {
+            ui.add_space(6.0);
+            ui.colored_label(p.mark, group.name());
+            for entry in self.presets.iter().filter(|e| e.cfg.preset.group() == group) {
+                let name = super::short_name(&entry.name);
+                ui.horizontal(|ui| {
                     ui.add_space(14.0);
-                }
-                let mut included = cfg.includes(&entry.id);
-                ui.add_enabled_ui(!cfg.all, |ui| {
-                    if ui.checkbox(&mut included, &name).changed() {
-                        if included {
-                            cfg.scenes.push(entry.id.clone());
+                    let mut included = cfg.includes(&entry.id);
+                    ui.add_enabled_ui(!cfg.all, |ui| {
+                        if ui.checkbox(&mut included, &name).changed() {
+                            if included {
+                                cfg.scenes.push(entry.id.clone());
+                            } else {
+                                cfg.scenes.retain(|id| *id != entry.id);
+                            }
+                        }
+                    });
+                    let mut own = cfg.durations.contains_key(&entry.id);
+                    if ui.checkbox(&mut own, "tiempo propio").changed() {
+                        if own {
+                            cfg.durations.insert(entry.id.clone(), cfg.interval_secs);
                         } else {
-                            cfg.scenes.retain(|id| *id != entry.id);
+                            cfg.durations.remove(&entry.id);
                         }
                     }
-                });
-                let mut own = cfg.durations.contains_key(&entry.id);
-                if ui.checkbox(&mut own, "tiempo propio").changed() {
-                    if own {
-                        cfg.durations.insert(entry.id.clone(), cfg.interval_secs);
-                    } else {
-                        cfg.durations.remove(&entry.id);
+                    if let Some(secs) = cfg.durations.get_mut(&entry.id) {
+                        ui.add(
+                            egui::DragValue::new(secs)
+                                .range(scene_shuffle::INTERVAL)
+                                .speed(1.0)
+                                .suffix(" s"),
+                        );
                     }
-                }
-                if let Some(secs) = cfg.durations.get_mut(&entry.id) {
-                    ui.add(
-                        egui::DragValue::new(secs)
-                            .range(scene_shuffle::INTERVAL)
-                            .speed(1.0)
-                            .suffix(" s"),
-                    );
-                }
-            });
+                });
+            }
         }
         if cfg != self.prefs.scene_shuffle {
             if cfg.enabled != self.prefs.scene_shuffle.enabled {
@@ -616,7 +628,7 @@ pub(super) fn folder_row(ui: &mut Ui, path: &str, note: &str, removable: bool, p
     if removable && icon_button(&mut row, Icon::Close, "Quitar carpeta", false, p).clicked() {
         action = FolderAction::Remove;
     }
-    if icon_button(&mut row, Icon::Up, "Abrir en el Explorador", false, p).clicked() {
+    if icon_button(&mut row, Icon::Up, system::OPEN_FOLDER, false, p).clicked() {
         action = FolderAction::Open;
     }
     action

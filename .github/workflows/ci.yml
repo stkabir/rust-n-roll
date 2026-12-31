@@ -9,14 +9,14 @@ jobs:
   test:
     runs-on: windows-latest
     steps:
-      # El proyecto depende de Veeet por ruta (`../music-player`): se baja al lado.
+      # El proyecto depende de Veeet por ruta (`../veeet`): se baja al lado.
       - uses: actions/checkout@v4
         with:
           path: rust-n-roll
       - uses: actions/checkout@v4
         with:
           repository: stkabir/veeet
-          path: music-player
+          path: veeet
 
       - uses: dtolnay/rust-toolchain@stable
         with:

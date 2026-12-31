@@ -25,7 +25,7 @@ impl RnrApp {
             ui.add_space(4.0);
         }
         if let Some(folder) = open
-            && let Err(err) = std::process::Command::new("explorer").arg(&folder).spawn()
+            && let Err(err) = crate::system::open(&folder)
         {
             self.notify(format!("No se pudo abrir {folder}: {err}"));
         }

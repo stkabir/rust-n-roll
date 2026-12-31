@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Rust'n'Roll
+GenericName=Reproductor de música
+GenericName[en]=Music player
+Comment=Tu música y Spotify en una misma cola, con visualizaciones
+Comment[en]=Your music and Spotify in one queue, with visualizations
+Exec=rust-n-roll %F
+Icon=rust-n-roll
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=música;audio;canciones;spotify;music;player;
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/mp4;audio/x-m4a;audio/wav;audio/x-wav;audio/vnd.wave;
+StartupWMClass=rust-n-roll

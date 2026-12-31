@@ -132,7 +132,11 @@ impl Drop for Hotkeys {
     }
 }
 
+#[cfg(not(windows))]
+pub use crate::system::set_autostart;
+
 /// Abre la app al iniciar sesión en Windows, directo en la bandeja.
+#[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use std::ffi::c_void;
     use windows::core::{w, HSTRING};

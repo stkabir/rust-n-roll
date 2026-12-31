@@ -1,6 +1,6 @@
 [package]
 name = "rust-n-roll"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 description = "Reproductor de música estilo Windows Media Player con las visualizaciones de Veeet"
 license = "GPL-3.0-or-later"
@@ -31,8 +31,29 @@ toml = "1"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 # Solo el núcleo de Veeet (análisis, render y escenas), sin su editor.
-veeet = { path = "../music-player", default-features = false }
+veeet = { path = "../veeet", default-features = false }
 webbrowser = "1"
+winit = "0.30"
+pollster = "0.3"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+global-hotkey = "0.11.0"
+notify = "8"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.28.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Con `ksni` el icono va por D-Bus, sin depender de GTK.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+# `use_zbus` tampoco necesita la biblioteca de D-Bus del sistema.
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+souvlaki = { version = "0.9", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["objc2-core-services"] }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation",
     "Media",
@@ -50,12 +71,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-winit = "0.30"
-pollster = "0.3"
-chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-tray-icon = "0.28.0"
-global-hotkey = "0.11.0"
-notify = "8"
 
 [patch.crates-io]
 # Arreglos para el control desde el celular; ver los comentarios "rust-n-roll".
@@ -63,6 +78,23 @@ librespot-connect = { path = "vendor/librespot-connect" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[package.metadata.deb]
+name = "rust-n-roll"
+maintainer = "Stay True <https://staytruemx.com>"
+copyright = "Stay True"
+extended-description = "Reproduce tu música y Spotify en una misma cola, con las visualizaciones de Veeet."
+section = "sound"
+priority = "optional"
+# `$auto` solo ve lo enlazado; winit y wgpu abren lo demás al arrancar.
+depends = "$auto, libasound2-plugins, libegl1, libgl1, libvulkan1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2, xdg-utils"
+recommends = "mesa-vulkan-drivers, pipewire-pulse | pulseaudio, xdg-desktop-portal"
+suggests = "veeet, gnome-shell-extension-appindicator"
+assets = [
+    ["target/release/rust-n-roll", "usr/bin/", "755"],
+    ["packaging/linux/rust-n-roll.desktop", "usr/share/applications/", "644"],
+    ["assets/logo/app-icon-256.png", "usr/share/icons/hicolor/256x256/apps/rust-n-roll.png", "644"],
+]
 
 [profile.release]
 lto = "thin"

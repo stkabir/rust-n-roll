@@ -51,8 +51,8 @@ if (spawnSync("gh", ["auth", "status"], { stdio: "ignore" }).status !== 0) {
 }
 
 // Veeet se compila desde la carpeta hermana, con todo y cambios sin confirmar.
-const veeet = spawnSync("git", ["-C", join(root, "../music-player"), "status", "--porcelain"], { encoding: "utf8" });
-if (veeet.stdout?.trim()) console.warn("Aviso: ../music-player tiene cambios sin confirmar y entrarán en el .exe.\n");
+const veeet = spawnSync("git", ["-C", join(root, "../veeet"), "status", "--porcelain"], { encoding: "utf8" });
+if (veeet.stdout?.trim()) console.warn("Aviso: ../veeet tiene cambios sin confirmar y entrarán en el .exe.\n");
 
 // La carpeta de rustup no está en el PATH de todas las terminales. Windows escribe "Path".
 const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";

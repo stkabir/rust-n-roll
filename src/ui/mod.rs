@@ -32,7 +32,7 @@ use eframe::egui::{
 
 use eframe::{egui_wgpu, wgpu};
 use veeet::viz::render::WaveRenderer;
-use veeet::viz::VisualPreset;
+use veeet::viz::SceneGroup;
 
 use crate::app::{Page, RnrApp};
 use crate::config::{BarStyle, CoverSize, CoverStyle};
@@ -506,22 +506,11 @@ impl RnrApp {
             .active_preset_id
             .as_deref()
             .or_else(|| self.presets.first().map(|entry| entry.id.as_str()));
-        let mut drawn = Vec::new();
-        for entry in &self.presets {
-            let Some(group) = scene_group(entry.cfg.preset) else {
-                if menu_item(ui, &entry.name, active == Some(&entry.id), p) {
-                    chosen = Some(entry.clone());
-                }
-                continue;
-            };
-            // El grupo va completo donde aparece su primera escena.
-            if drawn.contains(&group) {
-                continue;
-            }
-            drawn.push(group);
-            let members = || self.presets.iter().filter(|e| scene_group(e.cfg.preset) == Some(group));
+        // Los grupos son los de Veeet: salen del motor de cada escena.
+        for group in SceneGroup::all() {
+            let members = || self.presets.iter().filter(|e| e.cfg.preset.group() == group);
             let has_active = members().any(|e| active == Some(&e.id));
-            menu_group(ui, group, has_active, p, |ui| {
+            menu_group(ui, group.name(), has_active, p, |ui| {
                 for entry in members() {
                     let name = short_name(&entry.name);
                     if menu_item(ui, &name, active == Some(&entry.id), p) {
@@ -716,17 +705,6 @@ pub(super) fn short_name(name: &str) -> String {
     let rest = ["Esfera ", "Plenóptico "].iter().find_map(|prefix| name.strip_prefix(prefix));
     let mut chars = rest.unwrap_or(name).chars();
     chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect()
-}
-
-/// Submenú donde van las escenas de un mismo tipo de motor.
-pub(super) fn scene_group(engine: VisualPreset) -> Option<&'static str> {
-    use VisualPreset::*;
-    match engine {
-        SphereBubble | SpherePulse | Gravity => Some("Esferas"),
-        PlenCircles | PlenLines | PlenBars => Some("Plenóptico"),
-        Lorenz | Rossler | Aizawa | Thomas => Some("Atractores"),
-        _ => None,
-    }
 }
 
 /// Pinta la escena de Veeet con el tamaño de su área. El callback de Veeet usa

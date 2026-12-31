@@ -25,6 +25,7 @@ use crate::lyrics::Lyrics;
 use crate::queue::{Queue, Repeat, Snapshot};
 use crate::smtc::{Smtc, SmtcCommand};
 use crate::song::{self, fold, Group, Song};
+#[cfg(windows)]
 use crate::taskbar::Taskbar;
 use crate::tray::{self, Hotkeys, Tray};
 use crate::spotify::device::PlayerOptions;
@@ -271,6 +272,7 @@ pub struct RnrApp {
     pub(crate) seek_value: Option<f32>,
     smtc: Option<(Smtc, mpsc::Receiver<SmtcCommand>)>,
     smtc_time_at: Instant,
+    #[cfg(windows)]
     taskbar: Option<Taskbar>,
     /// Portada original de la canción actual, para SMTC.
     cover_tx: mpsc::Sender<(String, Vec<u8>)>,
@@ -389,6 +391,8 @@ impl RnrApp {
         files: Vec<PathBuf>,
     ) -> Self {
         let (system_tx, system_rx) = mpsc::channel();
+        #[cfg(target_os = "macos")]
+        crate::finder::listen(cc.egui_ctx.clone(), system_tx.clone());
         primary.serve(cc.egui_ctx.clone(), system_tx.clone());
         // Los archivos de la línea de comandos se abren en el primer cuadro,
         // ya con todo listo.
@@ -450,11 +454,10 @@ impl RnrApp {
             RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
             _ => None,
         });
-        let smtc = hwnd.and_then(|hwnd| {
-            Smtc::for_window(hwnd)
-                .inspect_err(|err| log::warn!("SMTC no disponible: {err:#}"))
-                .ok()
-        });
+        let smtc = Smtc::for_window(hwnd)
+            .inspect_err(|err| log::warn!("Controles multimedia no disponibles: {err:#}"))
+            .ok();
+        #[cfg(windows)]
         let taskbar = hwnd.and_then(|hwnd| {
             Taskbar::new(hwnd, config.prefs.colors.accent)
                 .inspect_err(|err| log::warn!("Miniatura de la barra de tareas: {err}"))
@@ -513,6 +516,7 @@ impl RnrApp {
             muted: false,
             seek_value: None,
             smtc,
+            #[cfg(windows)]
             taskbar,
             smtc_time_at: Instant::now(),
             cover_tx,
@@ -604,7 +608,7 @@ impl RnrApp {
         }
         app.restart_watch();
         // En desarrollo no se instala nada; solo se busca a mano.
-        if !cfg!(debug_assertions) {
+        if update::SELF_UPDATES && !cfg!(debug_assertions) {
             app.check_updates(false);
         }
         app
@@ -630,7 +634,8 @@ impl RnrApp {
     }
 
     fn poll_updates(&mut self) {
-        if self.update_rx.is_none()
+        if update::SELF_UPDATES
+            && self.update_rx.is_none()
             && !cfg!(debug_assertions)
             && self.update_checked.elapsed() >= UPDATE_EVERY
         {

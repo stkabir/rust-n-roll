@@ -43,7 +43,11 @@ impl RnrApp {
         // Con la bandeja activa, cerrar solo esconde la ventana.
         if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(Cmd::CancelClose);
-            ctx.send_viewport_cmd(Cmd::Visible(false));
+            ctx.send_viewport_cmd(if crate::system::can_hide_window() {
+                Cmd::Visible(false)
+            } else {
+                Cmd::Minimized(true)
+            });
         }
         while let Ok(command) = self.system_rx.try_recv() {
             match command {
@@ -102,7 +106,7 @@ impl RnrApp {
     // ——— Salida de audio ———————————————————————————————————————————
 
     /// Salidas de audio conectadas. Se vuelven a leer cada pocos segundos:
-    /// preguntarle a Windows en cada cuadro es lento.
+    /// preguntarle al sistema en cada cuadro es lento.
     pub(crate) fn audio_outputs(&mut self) -> &[String] {
         if self.audio_outputs.0.is_none_or(|read| read.elapsed() >= OUTPUTS_REREAD) {
             self.audio_outputs = (Some(Instant::now()), crate::engine::output_devices());
@@ -115,7 +119,7 @@ impl RnrApp {
         self.engine.as_ref().map(Engine::device).filter(|name| !name.is_empty())
     }
 
-    /// Cambia la salida de audio; `None` = la predeterminada de Windows.
+    /// Cambia la salida de audio; `None` = la predeterminada del sistema.
     pub(crate) fn set_audio_output(&mut self, name: Option<String>) {
         self.prefs.output_device = name;
         self.save_config();
@@ -213,7 +217,7 @@ impl RnrApp {
     pub(crate) fn set_autostart(&mut self, on: bool) {
         match tray::set_autostart(on) {
             Ok(()) => self.prefs.autostart = on,
-            Err(err) => self.notify(format!("No se pudo cambiar el inicio con Windows: {err}")),
+            Err(err) => self.notify(format!("No se pudo cambiar el inicio con {}: {err}", crate::system::NAME)),
         }
         self.save_config();
     }
